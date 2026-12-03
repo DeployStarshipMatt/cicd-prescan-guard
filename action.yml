@@ -1,0 +1,86 @@
+name: "NSA/CISA CI/CD Pre-Scan Guard"
+description: "Zero-dependency NSA/CISA pre-scan gate for GitHub Actions pinning, least-privilege tokens, web-shell patterns, obsolete TLS, secrets, supply-chain hooks, and RIM integrity."
+author: "DeployStarshipMatt"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  repo-path:
+    description: "Repository directory to scan"
+    required: false
+    default: "."
+  mode:
+    description: "Scan mode: pre-push, pr, or full"
+    required: false
+    default: "pr"
+  strict:
+    description: "Fail step when critical or high severity findings are found (true/false)"
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Optional output path for SARIF v2.1.0 report"
+    required: false
+    default: ""
+  git-diff:
+    description: "Optional base Git ref for diff-scoped scanning"
+    required: false
+    default: ""
+  verify-rim:
+    description: "Optional SHA-256 Reference Integrity Manifest JSON path"
+    required: false
+    default: ""
+
+outputs:
+  status:
+    description: "Scan result: PASS, WARN, or FAIL"
+    value: ${{ steps.scan.outputs.status }}
+  finding-count:
+    description: "Total number of findings reported"
+    value: ${{ steps.scan.outputs.finding_count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run cicd-prescan-guard
+      id: scan
+      shell: bash
+      env:
+        INPUT_REPO_PATH: ${{ inputs.repo-path }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_GIT_DIFF: ${{ inputs.git-diff }}
+        INPUT_VERIFY_RIM: ${{ inputs.verify-rim }}
+      run: |
+        set -euo pipefail
+        args=(--repo "$INPUT_REPO_PATH" --mode "$INPUT_MODE" --json)
+        if [ "$INPUT_STRICT" = "true" ]; then
+          args+=(--strict)
+        fi
+        if [ -n "$INPUT_SARIF_FILE" ]; then
+          args+=(--sarif "$INPUT_SARIF_FILE")
+        fi
+        if [ -n "$INPUT_GIT_DIFF" ]; then
+          args+=(--git-diff "$INPUT_GIT_DIFF")
+        fi
+        if [ -n "$INPUT_VERIFY_RIM" ]; then
+          args+=(--verify-rim "$INPUT_VERIFY_RIM")
+        fi
+
+        tmp_json="$(mktemp)"
+        set +e
+        python3 "${GITHUB_ACTION_PATH}/prescan_guard.py" "${args[@]}" > "$tmp_json"
+        rc=$?
+        set -e
+
+        cat "$tmp_json"
+        python3 - "$tmp_json" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, sys
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        print(f"status={data.get('status', 'FAIL')}")
+        print(f"finding_count={data.get('findingCount', 0)}")
+        PY
+        rm -f "$tmp_json"
+        exit "$rc"

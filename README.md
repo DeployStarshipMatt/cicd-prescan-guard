@@ -25,8 +25,10 @@ Modern compromises rarely slip in through a single loud bug — they arrive thro
 | `NSA-WS-01` | Critical | `nsacyber/Mitigating-Web-Shells` | Web-shell execution sinks, base64 eval droppers, `curl ... | sh` installers |
 | `NSA-TLS-01` | High | `nsacyber/Mitigating-Obsolete-TLS` | Obsolete SSL/TLS (`TLSv1`, `SSLv3`) & disabled cert validation (`verify=False`, `NODE_TLS_REJECT_UNAUTHORIZED=0`, `InsecureSkipVerify: true`) |
 | `NSA-SEC-01` | Critical | NSA/CISA Credential Hygiene | Hardcoded AWS keys, GitHub tokens, Stripe live keys, PEM private keys |
+| `NSA-SEC-02` | High | Configurable DLP & IP Denylist | Proprietary/IP terms, IPv4/IPv6 CIDRs, custom regexes, and sensitive filenames (`.prescan-denylist.json` / `--denylist`, `secrets_ip_guard.py`) |
+| `NSA-RATE-01` | High | Abuse & Resource-Exhaustion Protection | Sliding-window rate limits, backoff protection, and file/byte/line/finding scan resource quotas (`.prescan-quotas.json` / `--rate-limit-config`, `rate_limit_guard.py`) |
 | `NSA-SUP-01` | Critical / Medium | CISA/NSA Software Supply Chain | Malicious npm `preinstall`/`postinstall` downloaders & missing lockfiles |
-| `NSA-RIM-01` | Critical | `nsacyber/RIM-Tool` (HIRS) | Missing or tampered critical CI/hook/manifest files vs SHA-256 RIM baseline |
+| `NSA-RIM-01` | Critical | `nsacyber/RIM-Tool` (HIRS) | Missing, unlisted, or tampered critical CI/hook/manifest files vs SHA-256 RIM baseline (checked on every scan when `.rim-manifest.json` exists, or with `--verify-rim <path>`) |
 
 ---
 
@@ -58,6 +60,8 @@ Preserves any existing `pre-push` hook safely and installs a standalone copy int
 python3 install_prescan_guard.py /path/to/your/repo
 ```
 
+If the Python that ran the installer is later removed, the hook uses `python3` or `python` (3.11+) from your `PATH` and prints a warning until you re-run the installer. With no Python 3.11+ at all, it blocks the push (exit `2`) and says what to install.
+
 Pass `--with-workflow` to also drop a least-privilege workflow into `.github/workflows/nsa-prescan.yml`.
 
 ### 3. Add to Any GitHub Repository (`action.yml`)
@@ -83,11 +87,26 @@ See [`examples/nsa-prescan.yml`](examples/nsa-prescan.yml) for a full workflow t
 ### 4. Generate & Verify a SHA-256 Reference Integrity Manifest (`NSA-RIM-01`)
 
 ```bash
-# Baseline critical CI workflows, hooks, lockfiles, and manifests:
+# Baseline critical CI workflows, hooks, lockfiles, and manifests (fails exit 2 if 0 targets match):
 python3 prescan_guard.py --repo . --generate-rim .rim-manifest.json
 
-# Verify baseline in CI or pre-push (fails loudly on any tamper/missing file):
-python3 prescan_guard.py --repo . --mode full --verify-rim .rim-manifest.json --strict
+# Commit .rim-manifest.json. From then on every scan checks it with no extra flag: the pre-push hook,
+# action.yml, examples/nsa-prescan.yml and any plain CLI run. It fails loudly on missing/tampered files,
+# newly added unlisted RIM targets, empty/0-entry manifests, invalid paths, or non-sha256 algorithms:
+python3 prescan_guard.py --repo . --mode full --strict
+
+# A manifest stored somewhere else is checked only when named; --no-verify-rim skips the automatic check:
+python3 prescan_guard.py --repo . --mode full --verify-rim path/to/other-manifest.json --strict
+```
+
+> **RIM scope notes:** Every scan checks `.rim-manifest.json` at the top of `--repo` whenever anything exists at that path, so a manifest that is a folder, unreadable, or not valid JSON fails the scan instead of being skipped. `--verify-rim <path>` (or `action.yml`'s `verify-rim` input) checks that file instead, and `--no-verify-rim` turns the automatic check off. Hooks installed before this change keep their old scanner copy until you re-run `install_prescan_guard.py`. Repositories with no `.rim-manifest.json` scan exactly as before (`rimCheckedCount` is `null`). Auto-discovery covers the fixed `_rim_targets()` set (`.github/workflows/*.yml|*.yaml`, `action.yml`, `prescan_guard.py`, `install_prescan_guard.py`, `scripts/nsa_cicd_prescan.py`, `.githooks/pre-push`, `package-lock.json`, `pyproject.toml`); non-target files are only checked when listed in the manifest. Both JSON (`rimCheckedCount`) and text (`rimChecked=<N>`) outputs report the count of checked manifest entries.
+
+### 5. Enforce Scan Resource Quotas & Rate Limiting (`NSA-RATE-01`)
+
+Add a `.prescan-quotas.json` file at the repository root (auto-detected on every scan, or pass `--rate-limit-config <path>` / `--no-rate-limit-config`) to cap scan resource consumption (`maxFiles`, `maxFileBytes`, `maxTotalBytes`, `maxLineBytes`, `maxFindings`) and configure sliding-window rate-limit policies (`rateLimit`) via `rate_limit_guard.py`:
+
+```bash
+python3 prescan_guard.py --repo . --mode full --rate-limit-config .prescan-quotas.json --strict
 ```
 
 ---
@@ -97,6 +116,8 @@ python3 prescan_guard.py --repo . --mode full --verify-rim .rim-manifest.json --
 ```bash
 python3 -B -m unittest discover -s tests -v
 ```
+
+Write fake keys in tests as joined strings, such as `"AKIA" + "IOSFODNN7EXAMPLE"`. GitHub push protection reads every commit you push, and a literal fake key can block it. `tests/test_publishable_tree.py` fails if any tracked line looks like a live key.
 
 ## License
 

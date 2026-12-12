@@ -16,7 +16,7 @@ inputs:
     required: false
     default: "pr"
   strict:
-    description: "Fail step when critical or high severity findings are found (true/false)"
+    description: "Fail step when critical or high severity findings are found ('true' or 'false' in any letter case; yes/no, on/off and 1/0 also work; empty means 'true'; anything else stops the step with exit 2)"
     required: false
     default: "true"
   sarif-file:
@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ""
   verify-rim:
-    description: "Optional SHA-256 Reference Integrity Manifest JSON path"
+    description: "Optional SHA-256 Reference Integrity Manifest JSON path; when empty, .rim-manifest.json in repo-path is checked if it exists"
     required: false
     default: ""
 
@@ -56,7 +56,31 @@ runs:
       run: |
         set -euo pipefail
         args=(--repo "$INPUT_REPO_PATH" --mode "$INPUT_MODE" --json)
-        if [ "$INPUT_STRICT" = "true" ]; then
+        strict_raw="${INPUT_STRICT-}"
+        strict="${strict_raw#"${strict_raw%%[![:space:]]*}"}"
+        strict="${strict%"${strict##*[![:space:]]}"}"
+        case "$strict" in
+          "")
+            strict_on=true
+            ;;
+          [Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|1)
+            strict_on=true
+            ;;
+          [Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|0)
+            strict_on=false
+            ;;
+          *)
+            printf "cicd-prescan-guard error: invalid 'strict' input %q (expected 'true' or 'false'; any letter case, yes/no, on/off and 1/0 also work)\n" "$strict_raw" >&2
+            if [ -n "${GITHUB_OUTPUT:-}" ]; then
+              printf 'status=FAIL\n' >> "$GITHUB_OUTPUT"
+            fi
+            exit 2
+            ;;
+        esac
+        if [ "$strict_raw" != "$strict_on" ]; then
+          printf "cicd-prescan-guard: 'strict' input %q read as '%s'\n" "$strict_raw" "$strict_on" >&2
+        fi
+        if [ "$strict_on" = true ]; then
           args+=(--strict)
         fi
         if [ -n "$INPUT_SARIF_FILE" ]; then
@@ -71,14 +95,14 @@ runs:
 
         tmp_json="$(mktemp)"
         set +e
-        python3 "${GITHUB_ACTION_PATH}/prescan_guard.py" "${args[@]}" > "$tmp_json"
+        python3 -I -S -B "${GITHUB_ACTION_PATH}/prescan_guard.py" "${args[@]}" > "$tmp_json"
         rc=$?
         set -e
 
         cat "$tmp_json"
-        python3 - "$tmp_json" >> "$GITHUB_OUTPUT" <<'PY'
-        import json, sys
-        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        python3 -I -S -B - "$tmp_json" >> "$GITHUB_OUTPUT" <<'PY'
+        import json, pathlib, sys
+        data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
         print(f"status={data.get('status', 'FAIL')}")
         print(f"finding_count={data.get('findingCount', 0)}")
         PY

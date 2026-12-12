@@ -27,12 +27,48 @@ jobs:
           python-version: "3.12"
 
       - name: Bytecode compile check
-        run: python3 -B -m py_compile prescan_guard.py install_prescan_guard.py tests/test_prescan_guard.py
+        run: python3 -B -m py_compile prescan_guard.py install_prescan_guard.py secrets_ip_guard.py rate_limit_guard.py tests/test_prescan_guard.py tests/test_secrets_ip_guard.py tests/test_rate_limit_guard.py
 
       - name: Run full unit & git integration test suite
         run: python3 -B -m unittest discover -s tests -v
 
-      - name: Run strict NSA/CISA self-scan with SARIF generation
+      - name: Run secret-scan security check and generate SARIF
         run: |
           python3 -B prescan_guard.py --repo . --mode full --strict --sarif self-scan.sarif
           python3 -B -c "import json; d = json.load(open('self-scan.sarif')); assert d['version'] == '2.1.0'; assert len(d['runs'][0]['results']) == 0"
+
+      - name: Send optional CI failure alert
+        if: ${{ failure() }}
+        env:
+          CI_FAILURE_WEBHOOK: ${{ secrets.CI_FAILURE_WEBHOOK }}
+          CI_REPOSITORY: ${{ github.repository }}
+          CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          from urllib.parse import urlparse
+          import urllib.request
+
+          webhook = os.environ.get("CI_FAILURE_WEBHOOK", "").strip()
+          if not webhook:
+              print("CI_FAILURE_WEBHOOK is not configured; skipping external alert.")
+              raise SystemExit(0)
+
+          parsed_webhook = urlparse(webhook)
+          if parsed_webhook.scheme != "https" or not parsed_webhook.netloc:
+              raise SystemExit("CI_FAILURE_WEBHOOK must be a valid https:// URL")
+
+          payload = json.dumps({
+              "text": f"CI failed for {os.environ['CI_REPOSITORY']}: {os.environ['CI_RUN_URL']}"
+          }).encode()
+          request = urllib.request.Request(
+              webhook,
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(request, timeout=10) as response:
+              if not 200 <= response.status < 300:
+                  raise SystemExit(f"CI failure alert returned HTTP {response.status}")
+          PY

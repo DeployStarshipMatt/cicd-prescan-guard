@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
@@ -364,6 +366,394 @@ class TestQuotaExactContracts(unittest.TestCase):
                 "API/scan rate limit exceeded for 'k' (limit=1/2.5s, retryAfter=3s, strikes=1) (NSA-RATE-01).",
             ),
         )
+
+
+class TestQuotaTrackerCharacterization(unittest.TestCase):
+    """Pin quota tracker boundary semantics, precedence, state invariants, and rate checks."""
+
+    def test_initial_state_and_unbounded_tracking(self) -> None:
+        cfg = quota.ScanQuotaConfig()
+        tracker = quota_tracker.ScanQuotaTracker(cfg)
+        self.assertIs(tracker.config, cfg)
+        self.assertEqual(
+            (tracker.files_scanned, tracker.total_bytes_scanned, tracker.file_limit_exceeded, tracker.total_bytes_exceeded),
+            (0, 0, False, False),
+        )
+        self.assertEqual(tracker.check_file("empty.py", 0), (True, None))
+        self.assertEqual(tracker.check_file("large.py", 1_000_000), (True, None))
+        self.assertEqual((tracker.files_scanned, tracker.total_bytes_scanned), (2, 1_000_000))
+        self.assertEqual((tracker.file_limit_exceeded, tracker.total_bytes_exceeded), (False, False))
+
+    def test_invalid_size_bytes_raises_before_mutating_state_or_checking_caps(self) -> None:
+        tracker = quota_tracker.ScanQuotaTracker(quota.ScanQuotaConfig(max_files=1))
+        self.assertEqual(tracker.check_file("a.py", 4), (True, None))
+        # Trip max_files first so file_limit_exceeded is latched.
+        allowed, match = tracker.check_file("b.py", 1)
+        self.assertFalse(allowed)
+        self.assertIsNotNone(match)
+
+        for bad_size in (-100, -1, False, True, 0.0, 1.5, "0", None):
+            with self.subTest(bad_size=bad_size):
+                with self.assertRaisesRegex(ValueError, r"^size_bytes must be an integer >= 0$"):
+                    tracker.check_file("c.py", bad_size)  # type: ignore[arg-type]
+
+        self.assertEqual(
+            (tracker.files_scanned, tracker.total_bytes_scanned, tracker.file_limit_exceeded, tracker.total_bytes_exceeded),
+            (1, 4, True, False),
+        )
+
+    def test_check_file_quota_precedence_and_repeat_per_file_reporting(self) -> None:
+        # Per-file byte cap beats cumulative byte cap and does not latch total_bytes_exceeded.
+        tracker = quota_tracker.ScanQuotaTracker(quota.ScanQuotaConfig(max_files=4, max_file_bytes=10, max_total_bytes=12))
+        for name in ("big1.py", "big2.py"):
+            allowed, match = tracker.check_file(name, 20)
+            self.assertFalse(allowed)
+            self.assertIsNotNone(match)
+            assert match is not None
+            self.assertEqual(match.category, "quota-max-file-bytes")
+            self.assertEqual(match.file, name)
+        self.assertEqual(
+            (tracker.files_scanned, tracker.total_bytes_scanned, tracker.file_limit_exceeded, tracker.total_bytes_exceeded),
+            (2, 0, False, False),
+        )
+
+        # Exact cumulative boundary is allowed; next file exceeding cumulative cap latches once.
+        self.assertEqual(tracker.check_file("ok1.py", 10), (True, None))
+        self.assertEqual(tracker.check_file("ok2.py", 2), (True, None))
+        self.assertEqual((tracker.files_scanned, tracker.total_bytes_scanned), (4, 12))
+
+        # File-count cap beats both byte caps when files_scanned reaches max_files.
+        allowed_over, match_over = tracker.check_file("fifth.py", 999)
+        self.assertFalse(allowed_over)
+        self.assertIsNotNone(match_over)
+        assert match_over is not None
+        self.assertEqual(match_over.category, "quota-max-files")
+        self.assertTrue(tracker.file_limit_exceeded)
+        self.assertFalse(tracker.total_bytes_exceeded)
+        self.assertEqual(tracker.files_scanned, 4)
+
+    def test_check_line_length_handles_empty_exact_boundary_and_lone_surrogates(self) -> None:
+        tracker = quota_tracker.ScanQuotaTracker(quota.ScanQuotaConfig(max_line_bytes=4))
+        self.assertIsNone(tracker.check_line_length("a.py", 1, ""))
+        # 4-byte UTF-8 sequence (emoji) is exactly at limit.
+        self.assertIsNone(tracker.check_line_length("a.py", 2, "\U0001f600"))
+        # Lone surrogates are ignored by utf-8(errors="ignore") instead of raising UnicodeEncodeError.
+        self.assertIsNone(tracker.check_line_length("a.py", 3, "\ud800" * 10 + "abcd"))
+        over = tracker.check_line_length("a.py", 9, "\U0001f600x")
+        self.assertEqual(
+            over,
+            quota.QuotaMatch(
+                "NSA-RATE-01",
+                "high",
+                "quota-max-line-bytes",
+                "a.py",
+                9,
+                "Line length (5 bytes) exceeds maxLineBytes=4; line skipped to prevent regex CPU abuse (NSA-RATE-01).",
+            ),
+        )
+
+    def test_apply_findings_cap_preserves_input_list_and_unbounded_identity(self) -> None:
+        unbounded = quota_tracker.ScanQuotaTracker(quota.ScanQuotaConfig())
+        items = [{"id": 1}, {"id": 2}]
+        self.assertIs(unbounded.apply_findings_cap(items), items)
+
+        bounded = quota_tracker.ScanQuotaTracker(quota.ScanQuotaConfig(max_findings=2))
+        empty: list[dict] = []
+        self.assertIs(bounded.apply_findings_cap(empty), empty)
+
+        original = [{"id": 1}, {"id": 2}, {"id": 3}]
+        capped = bounded.apply_findings_cap(original)
+        self.assertIsNot(capped, original)
+        self.assertEqual(original, [{"id": 1}, {"id": 2}, {"id": 3}])
+        self.assertEqual(len(capped), 3)
+        self.assertEqual(capped[:2], [{"id": 1}, {"id": 2}])
+        self.assertEqual(capped[2]["file"], quota.DEFAULT_QUOTA_FILE)
+        self.assertEqual(capped[2]["line"], 1)
+        self.assertIn("maxFindings=2, omitted=1", capped[2]["message"])
+
+    def test_check_invocation_rate_forwards_cost_rounds_retry_and_formats_window(self) -> None:
+        limiter = rate_limit_guard.SlidingWindowRateLimiter(
+            rate_limit_guard.RateLimitPolicy(
+                max_requests=2,
+                window_seconds=10.0,
+                backoff_base_seconds=0.0,
+                backoff_max_seconds=0.0,
+            )
+        )
+        # Cost > limit reports cost-exceeds-limit and integer window formatting (:g -> 10s).
+        d_cost, m_cost = quota_tracker.check_invocation_rate("job", limiter, cost=3, now=5.0)
+        self.assertFalse(d_cost.allowed)
+        self.assertEqual(
+            m_cost,
+            quota.QuotaMatch(
+                "NSA-RATE-01",
+                "high",
+                "cost-exceeds-limit",
+                quota.DEFAULT_QUOTA_FILE,
+                1,
+                "API/scan rate limit exceeded for 'job' (limit=2/10s, retryAfter=10s, strikes=1) (NSA-RATE-01).",
+            ),
+        )
+
+        # Tiny remaining retry delay clamps up to retryAfter=1s.
+        d_ok, m_ok = quota_tracker.check_invocation_rate("job2", limiter, cost=2, now=10.0)
+        self.assertTrue(d_ok.allowed)
+        self.assertIsNone(m_ok)
+        d_tiny, m_tiny = quota_tracker.check_invocation_rate("job2", limiter, cost=1, now=19.99)
+        self.assertFalse(d_tiny.allowed)
+        self.assertEqual(
+            m_tiny,
+            quota.QuotaMatch(
+                "NSA-RATE-01",
+                "high",
+                "rate-limit-exceeded",
+                quota.DEFAULT_QUOTA_FILE,
+                1,
+                "API/scan rate limit exceeded for 'job2' (limit=2/10s, retryAfter=1s, strikes=1) (NSA-RATE-01).",
+            ),
+        )
+
+    def test_tracker_helpers_and_acyclic_rate_limit_import(self) -> None:
+        import ast
+        from typing import get_type_hints
+
+        # Tracker module must not statically import rate_limit_guard (prevents circular edge).
+        tracker_src = Path(quota_tracker.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(tracker_src)
+        imported_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+        self.assertNotIn("rate_limit_guard", imported_modules)
+        self.assertIn("return", get_type_hints(quota_tracker.check_invocation_rate))
+
+        # Helper boundary checks: 0, positive, negative, bool, lone surrogates, and retry clamping.
+        self.assertEqual(quota_tracker._validate_size_bytes(0), 0)
+        self.assertEqual(quota_tracker._validate_size_bytes(42), 42)
+        for bad in (-1, True, False, 1.0, "1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                quota_tracker._validate_size_bytes(bad)
+
+        self.assertEqual(quota_tracker._utf8_byte_length(""), 0)
+        self.assertEqual(quota_tracker._utf8_byte_length("\u00e9\ud800"), 2)
+
+        sample = quota.QuotaMatch("NSA-RATE-01", "high", "quota-max-findings", "r.json", 1, "truncated")
+        self.assertEqual(
+            quota_tracker._finding_dict(sample),
+            {"ruleId": "NSA-RATE-01", "severity": "high", "file": "r.json", "line": 1, "message": "truncated"},
+        )
+
+        zero_retry = rate_limit_guard.RateLimitDecision(
+            allowed=False,
+            key="api",
+            limit=5,
+            remaining=0,
+            reset_after_seconds=0.0,
+            retry_after_seconds=0.0,
+            strikes=2,
+            reason="rate-limit-exceeded",
+        )
+        self.assertEqual(
+            quota_tracker._rate_limit_denial_match(zero_retry, 60.0),
+            quota.QuotaMatch(
+                "NSA-RATE-01",
+                "high",
+                "rate-limit-exceeded",
+                quota.DEFAULT_QUOTA_FILE,
+                1,
+                "API/scan rate limit exceeded for 'api' (limit=5/60s, retryAfter=1s, strikes=2) (NSA-RATE-01).",
+            ),
+        )
+
+
+class TestQuotaConfigCharacterization(unittest.TestCase):
+    """Pin quota config loader I/O errors, schema boundaries, and helper contracts."""
+
+    def test_load_rejects_nul_missing_directory_broken_symlink_unreadable_and_non_object_json(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"^quota config path contains a NUL byte$"):
+            _load(Path("/tmp/bad\x00.json"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            missing = root / "missing.json"
+            with self.assertRaisesRegex(ValueError, rf"^quota config file does not exist: {re.escape(str(missing))}$"):
+                _load(missing)
+
+            directory = root / "dir.json"
+            directory.mkdir()
+            with self.assertRaisesRegex(ValueError, rf"^quota config file does not exist: {re.escape(str(directory))}$"):
+                _load(directory)
+
+            broken = root / "broken.json"
+            os.symlink(root / "target-does-not-exist.json", broken)
+            with self.assertRaisesRegex(ValueError, rf"^quota config file does not exist: {re.escape(str(broken))}$"):
+                _load(broken)
+
+            unreadable = write_quota_config(root, {"maxFiles": 1}, filename="unreadable.json")
+            with mock.patch.object(Path, "read_text", side_effect=OSError("permission denied")):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    rf"^unable to read quota config file {re.escape(str(unreadable))}: permission denied$",
+                ):
+                    _load(unreadable)
+
+            bad_json = write_quota_config(root, "{not-valid-json", filename="bad.json")
+            with self.assertRaisesRegex(ValueError, rf"^invalid JSON in quota config file {re.escape(str(bad_json))}: "):
+                _load(bad_json)
+
+            for raw_text in ("[]", "123", '"hello"', "true", "null"):
+                with self.subTest(raw_text=raw_text):
+                    non_obj = write_quota_config(root, raw_text, filename="non_obj.json")
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        rf"^quota config file {re.escape(str(non_obj))} must contain a JSON object$",
+                    ):
+                        _load(non_obj)
+
+    def test_load_empty_object_and_explicit_rate_limit_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty_path = write_quota_config(root, {}, filename="empty.json")
+            empty_cfg = _load(empty_path)
+            self.assertTrue(empty_cfg.is_empty)
+            self.assertEqual(empty_cfg.source_path, str(empty_path))
+            self.assertIsNone(empty_cfg.rate_limit)
+
+            explicit_path = write_quota_config(
+                root,
+                {
+                    "rateLimit": {
+                        "maxRequests": 7,
+                        "windowSeconds": 12.5,
+                        "maxTrackedKeys": 16,
+                        "backoffBaseSeconds": 0.25,
+                        "backoffMaxSeconds": 4.5,
+                    }
+                },
+                filename="explicit.json",
+            )
+            explicit_cfg = _load(explicit_path)
+            self.assertFalse(explicit_cfg.is_empty)
+            assert explicit_cfg.rate_limit is not None
+            self.assertEqual(
+                (
+                    explicit_cfg.rate_limit.max_requests,
+                    explicit_cfg.rate_limit.window_seconds,
+                    explicit_cfg.rate_limit.max_tracked_keys,
+                    explicit_cfg.rate_limit.backoff_base_seconds,
+                    explicit_cfg.rate_limit.backoff_max_seconds,
+                ),
+                (7, 12.5, 16, 0.25, 4.5),
+            )
+
+    def test_rate_limit_required_fields_null_and_type_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for payload in ({}, {"maxRequests": 1}, {"windowSeconds": 10}):
+                cfg_path = write_quota_config(root, {"rateLimit": payload}, filename="req.json")
+                with self.subTest(payload=payload):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        rf"^quota field 'rateLimit' in {re.escape(str(cfg_path))} requires 'maxRequests' and 'windowSeconds'$",
+                    ):
+                        _load(cfg_path)
+
+            for bad_section in (123, True, "fast", []):
+                cfg_path = write_quota_config(root, {"rateLimit": bad_section}, filename="type.json")
+                with self.subTest(bad_section=bad_section):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        rf"^quota field 'rateLimit' in {re.escape(str(cfg_path))} must be a JSON object$",
+                    ):
+                        _load(cfg_path)
+
+            for bad_values in (
+                {"maxRequests": None, "windowSeconds": 10},
+                {"maxRequests": 1, "windowSeconds": None},
+                {"maxRequests": True, "windowSeconds": 10},
+                {"maxRequests": 1, "windowSeconds": False},
+                {"maxRequests": 1, "windowSeconds": 10, "maxTrackedKeys": True},
+                {"maxRequests": 1, "windowSeconds": 10, "backoffBaseSeconds": False},
+                {"maxRequests": 1, "windowSeconds": 10, "backoffMaxSeconds": True},
+            ):
+                cfg_path = write_quota_config(root, {"rateLimit": bad_values}, filename="vals.json")
+                with self.subTest(bad_values=bad_values):
+                    with self.assertRaisesRegex(ValueError, rf"^invalid rateLimit policy in {re.escape(str(cfg_path))}: "):
+                        _load(cfg_path)
+
+    def test_default_quota_config_path_detects_regular_file_and_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            regular = write_quota_config(root, {}, filename=quota.DEFAULT_QUOTA_FILE)
+            self.assertEqual(quota.default_quota_config_path(root), regular)
+
+            regular.unlink()
+            directory = root / quota.DEFAULT_QUOTA_FILE
+            directory.mkdir()
+            self.assertEqual(quota.default_quota_config_path(root), directory)
+
+    def test_internal_match_and_optional_field_helpers(self) -> None:
+        match = quota._quota_match("quota-test", "a.py", "msg", line=42)
+        self.assertEqual(
+            match,
+            quota.QuotaMatch("NSA-RATE-01", "high", "quota-test", "a.py", 42, "msg"),
+        )
+        self.assertEqual(quota._deny("quota-test", "a.py", "msg", line=3), (False, quota.QuotaMatch("NSA-RATE-01", "high", "quota-test", "a.py", 3, "msg")))
+        self.assertEqual(quota._skipped("file"), "file skipped to prevent resource exhaustion (NSA-RATE-01).")
+
+        # Absent and explicit None return default; falsy non-None values still invoke parse.
+        self.assertEqual(quota._optional_field({}, "k", lambda v: int(v) + 1, 99), 99)
+        self.assertEqual(quota._optional_field({"k": None}, "k", lambda v: int(v) + 1, 99), 99)
+        self.assertEqual(quota._optional_field({"k": 0}, "k", lambda v: int(v) + 1, 99), 1)
+        self.assertEqual(quota._optional_field({"k": ""}, "k", lambda v: f"<{v}>", "default"), "<>")
+
+    def test_quota_module_helpers_and_acyclic_rate_limit_import(self) -> None:
+        import ast
+        from typing import get_type_hints
+
+        # Quota module must not statically import rate_limit_guard (breaks circular edge).
+        quota_src = Path(quota.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(quota_src)
+        imported_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+        self.assertNotIn("rate_limit_guard", imported_modules)
+
+        # Runtime type hints resolve without TYPE_CHECKING imports.
+        self.assertIn("rate_limit", get_type_hints(quota.ScanQuotaConfig))
+        self.assertIn("return", get_type_hints(quota._parse_rate_limit_section))
+        self.assertIn("return", get_type_hints(quota.load_quota_config_with_validators))
+
+        # Direct helper boundary checks.
+        quota._reject_unknown_keys({"a": 1}, frozenset({"a", "b"}), label="demo", source=Path("x.json"))
+        with self.assertRaisesRegex(ValueError, r"^unknown demo field\(s\) in x\.json: c, d$"):
+            quota._reject_unknown_keys({"d": 1, "a": 2, "c": 3}, frozenset({"a"}), label="demo", source=Path("x.json"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = write_quota_config(Path(tmp), {"maxFiles": 3, "maxFindings": None}, filename="h.json")
+            raw_obj = quota._read_quota_json_object(cfg_path)
+            self.assertEqual(raw_obj, {"maxFiles": 3, "maxFindings": None})
+            limits = quota._parse_top_level_limits(
+                raw_obj,
+                cfg_path,
+                require_positive_int=rate_limit_guard._require_positive_int,
+            )
+            self.assertEqual(
+                limits,
+                {
+                    "max_files": 3,
+                    "max_file_bytes": None,
+                    "max_total_bytes": None,
+                    "max_line_bytes": None,
+                    "max_findings": None,
+                },
+            )
 
 
 if __name__ == "__main__":

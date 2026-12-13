@@ -114,40 +114,49 @@ def _rule(
     }
 
 
-RULES: dict[str, dict[str, object]] = {
-    "NSA-GHA-01": _rule(
+_RULE_SPECS: tuple[tuple[str, str, str, str, str, str, tuple[str, ...], str], ...] = (
+    (
+        "NSA-GHA-01",
         "UnpinnedGitHubAction",
         "Third-party GitHub Action not pinned to a 40-char commit SHA.",
         "Pin external GitHub Actions in `uses:` to immutable 40-character commit SHAs per CISA/NSA Securing GitHub Actions guidance to block upstream tag hijacking.",
-        severity="high",
-        security_severity="7.8",
-        tags=["security", "ci-cd", "supply-chain", "nsa-cisa"],
+        "high",
+        "7.8",
+        ("security", "ci-cd", "supply-chain", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-GHA-02": _rule(
+    (
+        "NSA-GHA-02",
         "BroadOrMissingWorkflowPermissions",
         "GitHub Actions workflow lacks explicit least-privilege `permissions:`.",
         "Declare an explicit `permissions:` block (e.g. `permissions: contents: read`) and never use `permissions: write-all`.",
-        severity="high",
-        security_severity="7.5",
-        tags=["security", "ci-cd", "least-privilege", "nsa-cisa"],
+        "high",
+        "7.5",
+        ("security", "ci-cd", "least-privilege", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-GHA-03": _rule(
+    (
+        "NSA-GHA-03",
         "PoisonedPipelineExecution",
         "Unsafe `pull_request_target` checks out untrusted PR head code.",
         "Checking out `github.event.pull_request.head.*` inside a `pull_request_target` workflow grants untrusted fork code write/secret access.",
-        severity="critical",
-        security_severity="9.6",
-        tags=["security", "ci-cd", "ppe", "nsa-cisa"],
+        "critical",
+        "9.6",
+        ("security", "ci-cd", "ppe", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-GHA-04": _rule(
+    (
+        "NSA-GHA-04",
         "WorkflowScriptInjection",
         "Untrusted `github.event.*` expression interpolated directly inside `run:`.",
         "Bind untrusted GitHub event fields via step `env:` variables rather than interpolating `${{ github.event.* }}` or `${{ github.head_ref }}` directly inside shell `run:` commands.",
-        severity="critical",
-        security_severity="9.1",
-        tags=["security", "ci-cd", "injection", "nsa-cisa"],
+        "critical",
+        "9.1",
+        ("security", "ci-cd", "injection", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-WS-01": _rule(
+    (
+        "NSA-WS-01",
         "WebShellOrObfuscatedDropper",
         "Obfuscated dynamic execution, web-shell sink, or pipe-to-shell dropper.",
         (
@@ -155,12 +164,13 @@ RULES: dict[str, dict[str, object]] = {
             "base64 eval droppers, and `curl|wget ... "
             + "| sh` remote installers."
         ),
-        help_uri="https://github.com/nsacyber/Mitigating-Web-Shells",
-        severity="critical",
-        security_severity="9.4",
-        tags=["security", "malware", "web-shell", "nsa"],
+        "critical",
+        "9.4",
+        ("security", "malware", "web-shell", "nsa"),
+        "https://github.com/nsacyber/Mitigating-Web-Shells",
     ),
-    "NSA-TLS-01": _rule(
+    (
+        "NSA-TLS-01",
         "ObsoleteTLSOrCertVerifyBypass",
         "Obsolete SSL/TLS version or disabled TLS certificate verification.",
         (
@@ -171,52 +181,74 @@ RULES: dict[str, dict[str, object]] = {
             + "true`) "
             "per `nsacyber/Mitigating-Obsolete-TLS`."
         ),
-        help_uri="https://github.com/nsacyber/Mitigating-Obsolete-TLS",
-        severity="high",
-        security_severity="7.4",
-        tags=["security", "tls", "cryptography", "nsa"],
+        "high",
+        "7.4",
+        ("security", "tls", "cryptography", "nsa"),
+        "https://github.com/nsacyber/Mitigating-Obsolete-TLS",
     ),
-    "NSA-SEC-01": _rule(
+    (
+        "NSA-SEC-01",
         "HardcodedCredentialOrPrivateKey",
         "Potential credential literal, API secret key, or PEM private key.",
         "Blocks committed AWS keys, GitHub PATs, Stripe live secret keys, and PEM private keys before push or CI merge.",
-        severity="critical",
-        security_severity="9.8",
-        tags=["security", "secrets", "credentials", "nsa-cisa"],
+        "critical",
+        "9.8",
+        ("security", "secrets", "credentials", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-SEC-02": _rule(
+    (
+        "NSA-SEC-02",
         "SecretsAndIpDenylistViolation",
         "Proprietary term, restricted IP CIDR, denylisted pattern, or sensitive filename matched.",
         "Enforces configurable proprietary/IP term, IPv4/IPv6 CIDR, regex, and sensitive filename denylists before push or CI merge.",
-        severity="high",
-        security_severity="8.2",
-        tags=["security", "secrets", "ip-denylist", "dlp", "nsa-cisa"],
+        "high",
+        "8.2",
+        ("security", "secrets", "ip-denylist", "dlp", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-RATE-01": _rule(
+    (
+        "NSA-RATE-01",
         "RateLimitOrScanQuotaViolation",
         "API rate limit, abuse protection threshold, or scan resource quota exceeded.",
         "Enforces configurable sliding-window rate limits, backoff protection, and file/byte/line/finding scan resource quotas to guard CI/CD and pre-push gates against abuse and resource exhaustion.",
-        severity="high",
-        security_severity="7.5",
-        tags=["security", "rate-limit", "abuse-protection", "dos", "nsa-cisa"],
+        "high",
+        "7.5",
+        ("security", "rate-limit", "abuse-protection", "dos", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-SUP-01": _rule(
+    (
+        "NSA-SUP-01",
         "SupplyChainLifecycleOrLockfileRisk",
         "Dangerous package install hook or missing dependency lockfile.",
         "Detects `preinstall`/`postinstall`/`install` hooks invoking network downloaders or inline shells, and flags declared dependencies without a lockfile.",
-        severity="critical",
-        security_severity="8.9",
-        tags=["security", "supply-chain", "npm", "nsa-cisa"],
+        "critical",
+        "8.9",
+        ("security", "supply-chain", "npm", "nsa-cisa"),
+        _NSA_CISA_CICD_HELP_URI,
     ),
-    "NSA-RIM-01": _rule(
+    (
+        "NSA-RIM-01",
         "ReferenceIntegrityManifestMismatch",
         "Critical supply-chain/CI file missing or fails SHA-256 RIM attestation.",
         "Compares protected repository manifests and hooks against a signed or committed SHA-256 Reference Integrity Manifest (`nsacyber/RIM-Tool`).",
-        help_uri="https://github.com/nsacyber/RIM-Tool",
-        severity="critical",
-        security_severity="9.0",
-        tags=["security", "integrity", "rim", "nsa"],
+        "critical",
+        "9.0",
+        ("security", "integrity", "rim", "nsa"),
+        "https://github.com/nsacyber/RIM-Tool",
     ),
+)
+
+RULES: dict[str, dict[str, object]] = {
+    rule_id: _rule(
+        name,
+        short_desc,
+        full_desc,
+        severity=severity,
+        security_severity=security_severity,
+        tags=list(tags),
+        help_uri=help_uri,
+    )
+    for rule_id, name, short_desc, full_desc, severity, security_severity, tags, help_uri in _RULE_SPECS
 }
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -469,10 +501,11 @@ def _split_yaml_flow_key(entry: str) -> str:
     return entry.strip()
 
 
-def _flow_contains_pr_target(flow_text: str) -> bool:
+def _split_yaml_flow_entries(flow_text: str) -> tuple[bool, list[str]]:
+    """Split a top-level YAML flow sequence or mapping into `(is_mapping, raw_entries)`."""
     s = flow_text.strip()
     if not s or s[0] not in ("[", "{"):
-        return False
+        return False, []
     is_mapping = s[0] == "{"
     close_ch = "}" if is_mapping else "]"
     depth = 0
@@ -505,7 +538,11 @@ def _flow_contains_pr_target(flow_text: str) -> bool:
 
     if buf:
         entries.append("".join(buf))
+    return is_mapping, entries
 
+
+def _flow_contains_pr_target(flow_text: str) -> bool:
+    is_mapping, entries = _split_yaml_flow_entries(flow_text)
     for entry in entries:
         item = entry.strip()
         if not item:
@@ -906,6 +943,13 @@ def _package_json_findings(fp: Path, rel: str, mode: str) -> list[dict]:
     return findings
 
 
+def _is_secret_line(line: str) -> bool:
+    """Return True when a source line matches a hardcoded secret pattern (excluding placeholders)."""
+    if secrets_ip_guard is not None:
+        return secrets_ip_guard.match_secret_line(line) is not None
+    return bool(_SECRET_RE.search(line) and "EXAMPLE" not in line and "REDACTED" not in line)
+
+
 def _source_line_findings(
     rel: str,
     text: str,
@@ -920,12 +964,7 @@ def _source_line_findings(
             if line_match is not None:
                 findings.append(_quota_match_finding(line_match))
                 continue
-        has_secret = (
-            secrets_ip_guard.match_secret_line(line) is not None
-            if secrets_ip_guard is not None
-            else bool(_SECRET_RE.search(line) and "EXAMPLE" not in line and "REDACTED" not in line)
-        )
-        if has_secret:
+        if _is_secret_line(line):
             findings.append(
                 _finding("NSA-SEC-01", "critical", rel, idx, "Potential credential literal or PEM private key detected.")
             )
@@ -1087,24 +1126,51 @@ def generate_rim(repo: Path, out_path: Path) -> dict:
     return manifest
 
 
-def _verify_rim_with_count(repo: Path, rim_path: Path) -> tuple[list[dict], int]:
+def _load_rim_manifest(rim_path: Path) -> tuple[dict | None, dict | None]:
+    """Load and validate the RIM manifest header; return `(expected_files, error_finding)`."""
     if not rim_path.is_file():
-        return [_rim_finding(rim_path.name, "Requested RIM manifest file does not exist.")], 0
+        return None, _rim_finding(rim_path.name, "Requested RIM manifest file does not exist.")
     try:
         data = json.loads(rim_path.read_text(encoding="utf-8-sig"))
     except Exception:
-        return [_rim_finding(rim_path.name, "RIM manifest is invalid JSON.")], 0
+        return None, _rim_finding(rim_path.name, "RIM manifest is invalid JSON.")
     expected = data.get("files") if isinstance(data, dict) else None
     if not isinstance(expected, dict):
-        return [_rim_finding(rim_path.name, "Malformed RIM manifest (`files` mapping missing).")], 0
+        return None, _rim_finding(rim_path.name, "Malformed RIM manifest (`files` mapping missing).")
     algorithm = data.get("algorithm")
     if algorithm != "sha256":
-        return [
+        return None, _rim_finding(
+            rim_path.name,
+            f"Unsupported or missing RIM manifest algorithm (expected 'sha256', got {algorithm!r}).",
+        )
+    return expected, None
+
+
+def _verify_rim_entry(repo_root: Path, rel: object, exp_sha: object) -> tuple[dict | None, int]:
+    """Verify one RIM manifest entry; return `(finding_or_none, checked_increment)`."""
+    fp = _resolve_safe_rim_path(repo_root, rel)
+    if fp is None:
+        return _rim_finding(str(rel), "Invalid protected file path in RIM manifest."), 0
+    if not isinstance(exp_sha, str) or not _SHA256_RE.fullmatch(exp_sha):
+        return _rim_finding(rel, "Invalid SHA-256 digest in RIM manifest."), 0
+    if not fp.is_file():
+        return _rim_finding(rel, "Protected file recorded in RIM is missing."), 0
+    actual = hashlib.sha256(fp.read_bytes()).hexdigest()
+    if actual != exp_sha.lower():
+        return (
             _rim_finding(
-                rim_path.name,
-                f"Unsupported or missing RIM manifest algorithm (expected 'sha256', got {algorithm!r}).",
-            )
-        ], 0
+                rel,
+                f"SHA-256 mismatch against RIM baseline ({actual[:12]} != {exp_sha.lower()[:12]}).",
+            ),
+            1,
+        )
+    return None, 1
+
+
+def _verify_rim_with_count(repo: Path, rim_path: Path) -> tuple[list[dict], int]:
+    expected, load_err = _load_rim_manifest(rim_path)
+    if load_err is not None or expected is None:
+        return ([load_err] if load_err is not None else []), 0
 
     findings: list[dict] = []
     if not expected:
@@ -1117,25 +1183,10 @@ def _verify_rim_with_count(repo: Path, rim_path: Path) -> tuple[list[dict], int]
 
     checked_count = 0
     for rel, exp_sha in sorted(expected.items()):
-        fp = _resolve_safe_rim_path(repo_root, rel)
-        if fp is None:
-            findings.append(_rim_finding(str(rel), "Invalid protected file path in RIM manifest."))
-            continue
-        if not isinstance(exp_sha, str) or not _SHA256_RE.fullmatch(exp_sha):
-            findings.append(_rim_finding(rel, "Invalid SHA-256 digest in RIM manifest."))
-            continue
-        if not fp.is_file():
-            findings.append(_rim_finding(rel, "Protected file recorded in RIM is missing."))
-            continue
-        checked_count += 1
-        actual = hashlib.sha256(fp.read_bytes()).hexdigest()
-        if actual != exp_sha.lower():
-            findings.append(
-                _rim_finding(
-                    rel,
-                    f"SHA-256 mismatch against RIM baseline ({actual[:12]} != {exp_sha.lower()[:12]}).",
-                )
-            )
+        entry_finding, checked = _verify_rim_entry(repo_root, rel, exp_sha)
+        checked_count += checked
+        if entry_finding is not None:
+            findings.append(entry_finding)
     if checked_count == 0 and not findings:
         findings.append(_rim_finding(rim_path.name, "RIM verification checked 0 protected files."))
     return findings, checked_count

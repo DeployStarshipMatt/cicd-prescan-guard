@@ -87,60 +87,83 @@ SCAN_CODE_EXTS = {
     ".ps1",
 }
 
+_NSA_CISA_CICD_HELP_URI = (
+    "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF"
+)
+
+
+def _rule(
+    name: str,
+    short_description: str,
+    full_description: str,
+    *,
+    severity: str,
+    security_severity: str,
+    tags: list[str],
+    help_uri: str = _NSA_CISA_CICD_HELP_URI,
+) -> dict[str, object]:
+    """Build one RULES metadata entry with deterministic key order for SARIF output."""
+    return {
+        "name": name,
+        "shortDescription": short_description,
+        "fullDescription": full_description,
+        "helpUri": help_uri,
+        "defaultSeverity": severity,
+        "securitySeverity": security_severity,
+        "tags": tags,
+    }
+
+
 RULES: dict[str, dict[str, object]] = {
-    "NSA-GHA-01": {
-        "name": "UnpinnedGitHubAction",
-        "shortDescription": "Third-party GitHub Action not pinned to a 40-char commit SHA.",
-        "fullDescription": "Pin external GitHub Actions in `uses:` to immutable 40-character commit SHAs per CISA/NSA Securing GitHub Actions guidance to block upstream tag hijacking.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "high",
-        "securitySeverity": "7.8",
-        "tags": ["security", "ci-cd", "supply-chain", "nsa-cisa"],
-    },
-    "NSA-GHA-02": {
-        "name": "BroadOrMissingWorkflowPermissions",
-        "shortDescription": "GitHub Actions workflow lacks explicit least-privilege `permissions:`.",
-        "fullDescription": "Declare an explicit `permissions:` block (e.g. `permissions: contents: read`) and never use `permissions: write-all`.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "high",
-        "securitySeverity": "7.5",
-        "tags": ["security", "ci-cd", "least-privilege", "nsa-cisa"],
-    },
-    "NSA-GHA-03": {
-        "name": "PoisonedPipelineExecution",
-        "shortDescription": "Unsafe `pull_request_target` checks out untrusted PR head code.",
-        "fullDescription": "Checking out `github.event.pull_request.head.*` inside a `pull_request_target` workflow grants untrusted fork code write/secret access.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "critical",
-        "securitySeverity": "9.6",
-        "tags": ["security", "ci-cd", "ppe", "nsa-cisa"],
-    },
-    "NSA-GHA-04": {
-        "name": "WorkflowScriptInjection",
-        "shortDescription": "Untrusted `github.event.*` expression interpolated directly inside `run:`.",
-        "fullDescription": "Bind untrusted GitHub event fields via step `env:` variables rather than interpolating `${{ github.event.* }}` or `${{ github.head_ref }}` directly inside shell `run:` commands.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "critical",
-        "securitySeverity": "9.1",
-        "tags": ["security", "ci-cd", "injection", "nsa-cisa"],
-    },
-    "NSA-WS-01": {
-        "name": "WebShellOrObfuscatedDropper",
-        "shortDescription": "Obfuscated dynamic execution, web-shell sink, or pipe-to-shell dropper.",
-        "fullDescription": (
+    "NSA-GHA-01": _rule(
+        "UnpinnedGitHubAction",
+        "Third-party GitHub Action not pinned to a 40-char commit SHA.",
+        "Pin external GitHub Actions in `uses:` to immutable 40-character commit SHAs per CISA/NSA Securing GitHub Actions guidance to block upstream tag hijacking.",
+        severity="high",
+        security_severity="7.8",
+        tags=["security", "ci-cd", "supply-chain", "nsa-cisa"],
+    ),
+    "NSA-GHA-02": _rule(
+        "BroadOrMissingWorkflowPermissions",
+        "GitHub Actions workflow lacks explicit least-privilege `permissions:`.",
+        "Declare an explicit `permissions:` block (e.g. `permissions: contents: read`) and never use `permissions: write-all`.",
+        severity="high",
+        security_severity="7.5",
+        tags=["security", "ci-cd", "least-privilege", "nsa-cisa"],
+    ),
+    "NSA-GHA-03": _rule(
+        "PoisonedPipelineExecution",
+        "Unsafe `pull_request_target` checks out untrusted PR head code.",
+        "Checking out `github.event.pull_request.head.*` inside a `pull_request_target` workflow grants untrusted fork code write/secret access.",
+        severity="critical",
+        security_severity="9.6",
+        tags=["security", "ci-cd", "ppe", "nsa-cisa"],
+    ),
+    "NSA-GHA-04": _rule(
+        "WorkflowScriptInjection",
+        "Untrusted `github.event.*` expression interpolated directly inside `run:`.",
+        "Bind untrusted GitHub event fields via step `env:` variables rather than interpolating `${{ github.event.* }}` or `${{ github.head_ref }}` directly inside shell `run:` commands.",
+        severity="critical",
+        security_severity="9.1",
+        tags=["security", "ci-cd", "injection", "nsa-cisa"],
+    ),
+    "NSA-WS-01": _rule(
+        "WebShellOrObfuscatedDropper",
+        "Obfuscated dynamic execution, web-shell sink, or pipe-to-shell dropper.",
+        (
             "Detects web-shell superglobal execution (`nsacyber/Mitigating-Web-Shells`), "
             "base64 eval droppers, and `curl|wget ... "
             + "| sh` remote installers."
         ),
-        "helpUri": "https://github.com/nsacyber/Mitigating-Web-Shells",
-        "defaultSeverity": "critical",
-        "securitySeverity": "9.4",
-        "tags": ["security", "malware", "web-shell", "nsa"],
-    },
-    "NSA-TLS-01": {
-        "name": "ObsoleteTLSOrCertVerifyBypass",
-        "shortDescription": "Obsolete SSL/TLS version or disabled TLS certificate verification.",
-        "fullDescription": (
+        help_uri="https://github.com/nsacyber/Mitigating-Web-Shells",
+        severity="critical",
+        security_severity="9.4",
+        tags=["security", "malware", "web-shell", "nsa"],
+    ),
+    "NSA-TLS-01": _rule(
+        "ObsoleteTLSOrCertVerifyBypass",
+        "Obsolete SSL/TLS version or disabled TLS certificate verification.",
+        (
             "Flags SSLv2/SSLv3/TLS1.0/TLS1.1 protocols and certificate verification bypass flags "
             "(`verify"
             + "=False`, `NODE_TLS_REJECT_UNAUTHORIZED="
@@ -148,56 +171,52 @@ RULES: dict[str, dict[str, object]] = {
             + "true`) "
             "per `nsacyber/Mitigating-Obsolete-TLS`."
         ),
-        "helpUri": "https://github.com/nsacyber/Mitigating-Obsolete-TLS",
-        "defaultSeverity": "high",
-        "securitySeverity": "7.4",
-        "tags": ["security", "tls", "cryptography", "nsa"],
-    },
-    "NSA-SEC-01": {
-        "name": "HardcodedCredentialOrPrivateKey",
-        "shortDescription": "Potential credential literal, API secret key, or PEM private key.",
-        "fullDescription": "Blocks committed AWS keys, GitHub PATs, Stripe live secret keys, and PEM private keys before push or CI merge.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "critical",
-        "securitySeverity": "9.8",
-        "tags": ["security", "secrets", "credentials", "nsa-cisa"],
-    },
-    "NSA-SEC-02": {
-        "name": "SecretsAndIpDenylistViolation",
-        "shortDescription": "Proprietary term, restricted IP CIDR, denylisted pattern, or sensitive filename matched.",
-        "fullDescription": "Enforces configurable proprietary/IP term, IPv4/IPv6 CIDR, regex, and sensitive filename denylists before push or CI merge.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "high",
-        "securitySeverity": "8.2",
-        "tags": ["security", "secrets", "ip-denylist", "dlp", "nsa-cisa"],
-    },
-    "NSA-RATE-01": {
-        "name": "RateLimitOrScanQuotaViolation",
-        "shortDescription": "API rate limit, abuse protection threshold, or scan resource quota exceeded.",
-        "fullDescription": "Enforces configurable sliding-window rate limits, backoff protection, and file/byte/line/finding scan resource quotas to guard CI/CD and pre-push gates against abuse and resource exhaustion.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "high",
-        "securitySeverity": "7.5",
-        "tags": ["security", "rate-limit", "abuse-protection", "dos", "nsa-cisa"],
-    },
-    "NSA-SUP-01": {
-        "name": "SupplyChainLifecycleOrLockfileRisk",
-        "shortDescription": "Dangerous package install hook or missing dependency lockfile.",
-        "fullDescription": "Detects `preinstall`/`postinstall`/`install` hooks invoking network downloaders or inline shells, and flags declared dependencies without a lockfile.",
-        "helpUri": "https://media.defense.gov/2023/Jun/28/2003249466/-1/-1/0/CSI_DEFENDING_CI_CD_ENVIRONMENTS.PDF",
-        "defaultSeverity": "critical",
-        "securitySeverity": "8.9",
-        "tags": ["security", "supply-chain", "npm", "nsa-cisa"],
-    },
-    "NSA-RIM-01": {
-        "name": "ReferenceIntegrityManifestMismatch",
-        "shortDescription": "Critical supply-chain/CI file missing or fails SHA-256 RIM attestation.",
-        "fullDescription": "Compares protected repository manifests and hooks against a signed or committed SHA-256 Reference Integrity Manifest (`nsacyber/RIM-Tool`).",
-        "helpUri": "https://github.com/nsacyber/RIM-Tool",
-        "defaultSeverity": "critical",
-        "securitySeverity": "9.0",
-        "tags": ["security", "integrity", "rim", "nsa"],
-    },
+        help_uri="https://github.com/nsacyber/Mitigating-Obsolete-TLS",
+        severity="high",
+        security_severity="7.4",
+        tags=["security", "tls", "cryptography", "nsa"],
+    ),
+    "NSA-SEC-01": _rule(
+        "HardcodedCredentialOrPrivateKey",
+        "Potential credential literal, API secret key, or PEM private key.",
+        "Blocks committed AWS keys, GitHub PATs, Stripe live secret keys, and PEM private keys before push or CI merge.",
+        severity="critical",
+        security_severity="9.8",
+        tags=["security", "secrets", "credentials", "nsa-cisa"],
+    ),
+    "NSA-SEC-02": _rule(
+        "SecretsAndIpDenylistViolation",
+        "Proprietary term, restricted IP CIDR, denylisted pattern, or sensitive filename matched.",
+        "Enforces configurable proprietary/IP term, IPv4/IPv6 CIDR, regex, and sensitive filename denylists before push or CI merge.",
+        severity="high",
+        security_severity="8.2",
+        tags=["security", "secrets", "ip-denylist", "dlp", "nsa-cisa"],
+    ),
+    "NSA-RATE-01": _rule(
+        "RateLimitOrScanQuotaViolation",
+        "API rate limit, abuse protection threshold, or scan resource quota exceeded.",
+        "Enforces configurable sliding-window rate limits, backoff protection, and file/byte/line/finding scan resource quotas to guard CI/CD and pre-push gates against abuse and resource exhaustion.",
+        severity="high",
+        security_severity="7.5",
+        tags=["security", "rate-limit", "abuse-protection", "dos", "nsa-cisa"],
+    ),
+    "NSA-SUP-01": _rule(
+        "SupplyChainLifecycleOrLockfileRisk",
+        "Dangerous package install hook or missing dependency lockfile.",
+        "Detects `preinstall`/`postinstall`/`install` hooks invoking network downloaders or inline shells, and flags declared dependencies without a lockfile.",
+        severity="critical",
+        security_severity="8.9",
+        tags=["security", "supply-chain", "npm", "nsa-cisa"],
+    ),
+    "NSA-RIM-01": _rule(
+        "ReferenceIntegrityManifestMismatch",
+        "Critical supply-chain/CI file missing or fails SHA-256 RIM attestation.",
+        "Compares protected repository manifests and hooks against a signed or committed SHA-256 Reference Integrity Manifest (`nsacyber/RIM-Tool`).",
+        help_uri="https://github.com/nsacyber/RIM-Tool",
+        severity="critical",
+        security_severity="9.0",
+        tags=["security", "integrity", "rim", "nsa"],
+    ),
 }
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -766,6 +785,25 @@ def _safe_file_size(fp: Path) -> int:
         return 0
 
 
+def _quota_match_finding(match: rate_limit_guard.QuotaMatch) -> dict:
+    return _finding(match.rule_id, match.severity, match.file, match.line, match.message)
+
+
+def _allow_file_under_quota(
+    quota_tracker: rate_limit_guard.ScanQuotaTracker | None,
+    fp: Path,
+    rel: str,
+    findings: list[dict],
+) -> bool:
+    """Enforce per-file and total-byte scan quotas, appending any NSA-RATE-01 match."""
+    if quota_tracker is None:
+        return True
+    allow_read, quota_match = quota_tracker.check_file(rel, _safe_file_size(fp))
+    if quota_match is not None:
+        findings.append(_quota_match_finding(quota_match))
+    return allow_read
+
+
 def scan_github_workflows(
     repo: Path,
     only_files: set[str] | None = None,
@@ -780,20 +818,8 @@ def scan_github_workflows(
         rel = _norm_rel(yml, repo)
         if only_files is not None and not _is_changed(rel, only_files):
             continue
-        if quota_tracker is not None:
-            allow_read, quota_match = quota_tracker.check_file(rel, _safe_file_size(yml))
-            if quota_match is not None:
-                findings.append(
-                    _finding(
-                        quota_match.rule_id,
-                        quota_match.severity,
-                        quota_match.file,
-                        quota_match.line,
-                        quota_match.message,
-                    )
-                )
-            if not allow_read:
-                continue
+        if not _allow_file_under_quota(quota_tracker, yml, rel, findings):
+            continue
         findings.extend(_scan_workflow_file(rel, yml.read_text(encoding="utf-8", errors="ignore")))
 
     return findings
@@ -892,15 +918,7 @@ def _source_line_findings(
         if quota_tracker is not None:
             line_match = quota_tracker.check_line_length(rel, idx, line)
             if line_match is not None:
-                findings.append(
-                    _finding(
-                        line_match.rule_id,
-                        line_match.severity,
-                        line_match.file,
-                        line_match.line,
-                        line_match.message,
-                    )
-                )
+                findings.append(_quota_match_finding(line_match))
                 continue
         has_secret = (
             secrets_ip_guard.match_secret_line(line) is not None
@@ -937,22 +955,22 @@ def _source_line_findings(
     return findings
 
 
-def _is_denylist_config_file(fp: Path, denylist: secrets_ip_guard.DenylistConfig | None) -> bool:
-    if denylist is None or not denylist.source_path:
+def _is_config_source_file(fp: Path, config: object | None) -> bool:
+    source_path = getattr(config, "source_path", "") if config is not None else ""
+    if not source_path:
         return False
     try:
-        return fp.resolve() == Path(denylist.source_path).resolve()
+        return fp.resolve() == Path(source_path).resolve()
     except OSError:
         return False
+
+
+def _is_denylist_config_file(fp: Path, denylist: secrets_ip_guard.DenylistConfig | None) -> bool:
+    return _is_config_source_file(fp, denylist)
 
 
 def _is_quota_config_file(fp: Path, quota_config: rate_limit_guard.ScanQuotaConfig | None) -> bool:
-    if quota_config is None or not quota_config.source_path:
-        return False
-    try:
-        return fp.resolve() == Path(quota_config.source_path).resolve()
-    except OSError:
-        return False
+    return _is_config_source_file(fp, quota_config)
 
 
 def _source_file_findings(
@@ -978,20 +996,8 @@ def _source_file_findings(
             findings.append(_finding(fn_match.rule_id, fn_match.severity, rel, fn_match.line, fn_match.message))
     if fp.suffix.lower() not in SCAN_CODE_EXTS:
         return findings
-    if quota_tracker is not None:
-        allow_read, quota_match = quota_tracker.check_file(rel, _safe_file_size(fp))
-        if quota_match is not None:
-            findings.append(
-                _finding(
-                    quota_match.rule_id,
-                    quota_match.severity,
-                    quota_match.file,
-                    quota_match.line,
-                    quota_match.message,
-                )
-            )
-        if not allow_read:
-            return findings
+    if not _allow_file_under_quota(quota_tracker, fp, rel, findings):
+        return findings
     try:
         text = fp.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -1011,20 +1017,8 @@ def scan_code_and_supply_chain(
     findings: list[dict] = []
     for fp, rel in _iter_scan_files(repo, only_files):
         if fp.name == "package.json":
-            if quota_tracker is not None:
-                allow_read, quota_match = quota_tracker.check_file(rel, _safe_file_size(fp))
-                if quota_match is not None:
-                    findings.append(
-                        _finding(
-                            quota_match.rule_id,
-                            quota_match.severity,
-                            quota_match.file,
-                            quota_match.line,
-                            quota_match.message,
-                        )
-                    )
-                if not allow_read:
-                    continue
+            if not _allow_file_under_quota(quota_tracker, fp, rel, findings):
+                continue
             findings.extend(_package_json_findings(fp, rel, mode))
         else:
             findings.extend(_source_file_findings(fp, rel, repo, denylist=denylist, quota_tracker=quota_tracker))
@@ -1077,13 +1071,7 @@ def _resolve_safe_rim_path(repo_root: Path, rel: object) -> Path | None:
 
 
 def _rim_finding(file_ref: str, message: str) -> dict:
-    return {
-        "ruleId": "NSA-RIM-01",
-        "severity": "critical",
-        "file": file_ref,
-        "line": 1,
-        "message": message,
-    }
+    return _finding("NSA-RIM-01", "critical", file_ref, 1, message)
 
 
 def generate_rim(repo: Path, out_path: Path) -> dict:
@@ -1350,12 +1338,6 @@ DEFAULT_DENYLIST_FILE = ".prescan-denylist.json"
 DEFAULT_QUOTA_FILE = ".prescan-quotas.json"
 
 
-def _default_rim_manifest(repo: Path) -> Path | None:
-    """Return the repository's conventional RIM manifest whenever anything exists at that path, else None."""
-    candidate = repo / DEFAULT_RIM_MANIFEST
-    return candidate if os.path.lexists(candidate) else None
-
-
 def _add_file_or_skip(
     ap: argparse.ArgumentParser, flag: str, skip_flag: str, *, file_help: str, skip_help: str
 ) -> None:
@@ -1458,52 +1440,58 @@ def _generate_rim_command(ap: argparse.ArgumentParser, args: argparse.Namespace,
     return 0
 
 
+def _resolve_policy_path(
+    ap: argparse.ArgumentParser,
+    repo: Path,
+    *,
+    flag: str,
+    explicit: str | None,
+    skip: bool,
+    default_name: str,
+) -> Path | None:
+    """Resolve an explicit policy-file flag, skip when opted out, or fall back to the default repo path."""
+    if explicit is not None:
+        _require_path_arg(ap, flag, explicit)
+        raw_path = Path(explicit)
+        return raw_path.resolve() if raw_path.is_absolute() else (repo / raw_path).resolve()
+    if skip:
+        return None
+    candidate = repo / default_name
+    return candidate if os.path.lexists(candidate) else None
+
+
 def _rim_path_to_verify(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> Path | None:
     """Return `--verify-rim` (resolved), else the default manifest when present, or None with `--no-verify-rim`."""
-    if args.verify_rim is not None:
-        _require_path_arg(ap, "--verify-rim", args.verify_rim)
-        raw_rim = Path(args.verify_rim)
-        return raw_rim.resolve() if raw_rim.is_absolute() else (repo / raw_rim).resolve()
-    if args.no_verify_rim:
-        return None
-    return _default_rim_manifest(repo)
+    return _resolve_policy_path(
+        ap, repo, flag="--verify-rim", explicit=args.verify_rim, skip=args.no_verify_rim, default_name=DEFAULT_RIM_MANIFEST
+    )
 
 
 def _denylist_path_to_use(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> Path | None:
     """Return `--denylist` (resolved), else `.prescan-denylist.json` when present, or None with `--no-denylist`."""
-    if args.denylist is not None:
-        _require_path_arg(ap, "--denylist", args.denylist)
-        raw_path = Path(args.denylist)
-        return raw_path.resolve() if raw_path.is_absolute() else (repo / raw_path).resolve()
-    if args.no_denylist:
-        return None
-    candidate = repo / DEFAULT_DENYLIST_FILE
-    return candidate if os.path.lexists(candidate) else None
+    return _resolve_policy_path(
+        ap, repo, flag="--denylist", explicit=args.denylist, skip=args.no_denylist, default_name=DEFAULT_DENYLIST_FILE
+    )
 
 
 def _quota_config_path_to_use(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> Path | None:
     """Return `--rate-limit-config` (resolved), else `.prescan-quotas.json` when present, or None when disabled."""
-    if args.rate_limit_config is not None:
-        _require_path_arg(ap, "--rate-limit-config", args.rate_limit_config)
-        raw_path = Path(args.rate_limit_config)
-        return raw_path.resolve() if raw_path.is_absolute() else (repo / raw_path).resolve()
-    if args.no_rate_limit_config:
-        return None
-    candidate = repo / DEFAULT_QUOTA_FILE
-    return candidate if os.path.lexists(candidate) else None
+    return _resolve_policy_path(
+        ap,
+        repo,
+        flag="--rate-limit-config",
+        explicit=args.rate_limit_config,
+        skip=args.no_rate_limit_config,
+        default_name=DEFAULT_QUOTA_FILE,
+    )
 
 
 def _rbac_policy_path_to_use(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> Path | None:
     """Return `--rbac-policy` (resolved), else `.prescan-rbac.json` when present, or None when disabled."""
-    if args.rbac_policy is not None:
-        _require_path_arg(ap, "--rbac-policy", args.rbac_policy)
-        raw_path = Path(args.rbac_policy)
-        return raw_path.resolve() if raw_path.is_absolute() else (repo / raw_path).resolve()
-    if args.no_rbac_policy:
-        return None
     default_file = auth_rbac_guard.DEFAULT_RBAC_POLICY_FILE if auth_rbac_guard is not None else ".prescan-rbac.json"
-    candidate = repo / default_file
-    return candidate if os.path.lexists(candidate) else None
+    return _resolve_policy_path(
+        ap, repo, flag="--rbac-policy", explicit=args.rbac_policy, skip=args.no_rbac_policy, default_name=default_file
+    )
 
 
 def _enforce_rbac(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path, action: str) -> str | None:

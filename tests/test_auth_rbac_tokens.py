@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import unittest
+from unittest import mock
 
 import auth_rbac_tokens as tokens
 
@@ -67,6 +68,21 @@ class PrincipalCharacterization(unittest.TestCase):
             tokens.Principal("a", ("r",), ("x",), "t"),
             tokens.Principal("a", ("r",), ("x",), "t"),
         )
+        self.assertNotEqual(
+            tokens.Principal("a", ("r",), ("x",), "t"),
+            tokens.Principal("a", ("r",), ("x",), "t2"),
+        )
+        self.assertNotEqual(
+            tokens.Principal("a", ("r",), ("x",), "t"),
+            tokens.Principal("a", ("r",), ("y",), "t"),
+        )
+
+    def test_is_hashable_for_sets_and_dicts(self) -> None:
+        p1 = tokens.Principal("alice", ("viewer",), ("repo:*",), "j-1")
+        p2 = tokens.Principal("alice", ("viewer",), ("repo:*",), "j-1")
+        self.assertEqual(hash(p1), hash(p2))
+        self.assertEqual(len({p1, p2}), 1)
+        self.assertEqual({p1: "ok"}[p2], "ok")
 
 
 class Base64UrlHelpersCharacterization(unittest.TestCase):
@@ -92,6 +108,14 @@ class Base64UrlHelpersCharacterization(unittest.TestCase):
             with self.subTest(segment=bad):
                 with self.assertRaises(ValueError):
                     tokens._b64url_decode(bad)
+
+    def test_decode_rejects_none_and_non_string_types(self) -> None:
+        with self.assertRaisesRegex(ValueError, "malformed base64url token segment"):
+            tokens._b64url_decode(None)  # type: ignore[arg-type]
+        for bad in (123, b"AA"):
+            with self.subTest(segment=bad):
+                with self.assertRaises(TypeError):
+                    tokens._b64url_decode(bad)  # type: ignore[arg-type]
 
 
 class MintSignedTokenCharacterization(unittest.TestCase):
@@ -131,29 +155,67 @@ class MintSignedTokenCharacterization(unittest.TestCase):
         _, payload, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, ttl_seconds=1, now=99.9))
         self.assertEqual((payload["iat"], payload["exp"]), (99, 100))
 
+    def test_default_now_reads_and_truncates_wall_clock(self) -> None:
+        with mock.patch.object(tokens.time, "time", return_value=1700000123.89) as clock:
+            tok = tokens.mint_signed_token("alice", ["viewer"], SECRET, ttl_seconds=120)
+        clock.assert_called_once()
+        _, payload, _ = self._parts(tok)
+        self.assertEqual((payload["iat"], payload["exp"]), (1700000123, 1700000243))
+
+    def test_zero_and_negative_now_do_not_consult_wall_clock(self) -> None:
+        with mock.patch.object(tokens.time, "time", side_effect=AssertionError("clock should not be called")):
+            _, p_zero, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, ttl_seconds=5, now=0))
+            _, p_neg, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, ttl_seconds=50, now=-100))
+        self.assertEqual((p_zero["iat"], p_zero["exp"]), (0, 5))
+        self.assertEqual((p_neg["iat"], p_neg["exp"]), (-100, -50))
+
+    def test_single_pass_generators_and_duplicates_preserve_order(self) -> None:
+        roles_gen = (r for r in [" dev ", "ops", "dev"])
+        res_gen = (r for r in [" repo:a/* ", "repo:b/*", "repo:a/*"])
+        _, payload, _ = self._parts(
+            tokens.mint_signed_token("álice", roles_gen, SECRET, resources=res_gen, ttl_seconds=10**12, now=1)
+        )
+        self.assertEqual(payload["sub"], "álice")
+        self.assertEqual(payload["roles"], ["dev", "ops", "dev"])
+        self.assertEqual(payload["res"], ["repo:a/*", "repo:b/*", "repo:a/*"])
+        self.assertEqual(payload["exp"], 1 + 10**12)
+
     def test_token_id_included_only_when_truthy(self) -> None:
         _, with_id, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, now=0, token_id="t-1"))
+        _, spaces_id, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, now=0, token_id="   "))
         _, empty_id, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, now=0, token_id=""))
         self.assertEqual(with_id["jti"], "t-1")
+        self.assertEqual(spaces_id["jti"], "   ")
         self.assertNotIn("jti", empty_id)
 
     def test_secret_length_boundary_is_16_bytes_measured_in_utf8(self) -> None:
         tokens.mint_signed_token("a", ["r"], "x" * 16, now=0)
         tokens.mint_signed_token("a", ["r"], b"x" * 16, now=0)
+        tokens.mint_signed_token("a", ["r"], bytearray(b"x" * 16), now=0)
+        tokens.mint_signed_token("a", ["r"], memoryview(b"x" * 16), now=0)
         tokens.mint_signed_token("a", ["r"], "é" * 8, now=0)  # 8 chars, 16 UTF-8 bytes
-        for short in ("x" * 15, b"x" * 15, "", b""):
+        for short in ("x" * 15, b"x" * 15, bytearray(b"x" * 15), memoryview(b"x" * 15), "é" * 7 + "a", "", b""):
             with self.subTest(secret=short):
                 with self.assertRaisesRegex(ValueError, "at least 16 bytes"):
                     tokens.mint_signed_token("a", ["r"], short, now=0)
 
-    def test_str_and_bytes_secret_sign_identically(self) -> None:
-        self.assertEqual(
-            tokens.mint_signed_token("a", ["r"], SECRET, now=0),
-            tokens.mint_signed_token("a", ["r"], SECRET.encode("utf-8"), now=0),
-        )
+    def test_str_bytes_bytearray_and_memoryview_secrets_sign_identically(self) -> None:
+        expected = tokens.mint_signed_token("a", ["r"], SECRET, now=0)
+        raw = SECRET.encode("utf-8")
+        for candidate in (raw, bytearray(raw), memoryview(raw)):
+            with self.subTest(secret_type=type(candidate).__name__):
+                self.assertEqual(tokens.mint_signed_token("a", ["r"], candidate, now=0), expected)
+
+    def test_non_iterable_roles_resources_and_none_secret_raise_type_error(self) -> None:
+        with self.assertRaises(TypeError):
+            tokens.mint_signed_token("a", None, SECRET)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            tokens.mint_signed_token("a", ["r"], SECRET, resources=None)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            tokens.mint_signed_token("a", ["r"], None)  # type: ignore[arg-type]
 
     def test_invalid_actor(self) -> None:
-        for actor in ("", "   ", "al\x00ice", None, 5, b"alice"):
+        for actor in ("", "   ", "\t\n\r", "\u00a0", "al\x00ice", "\x00alice", "alice\x00", None, 5, b"alice"):
             with self.subTest(actor=actor):
                 with self.assertRaisesRegex(ValueError, "actor must be a non-empty string"):
                     tokens.mint_signed_token(actor, ["r"], SECRET)  # type: ignore[arg-type]
@@ -198,9 +260,22 @@ class VerifySignedTokenCharacterization(unittest.TestCase):
             tokens.Principal("alice", ("dev", "ops"), ("r:1", "r:2"), "j"),
         )
 
-    def test_bytes_secret_verifies_str_signed_token(self) -> None:
+    def test_bytes_bytearray_and_memoryview_secrets_verify_str_signed_token(self) -> None:
         tok = tokens.mint_signed_token("a", ["r"], SECRET, now=0)
-        self.assertEqual(tokens.verify_signed_token(tok, SECRET.encode("utf-8"), now=0).actor, "a")
+        raw = SECRET.encode("utf-8")
+        for candidate in (raw, bytearray(raw), memoryview(raw)):
+            with self.subTest(secret_type=type(candidate).__name__):
+                self.assertEqual(tokens.verify_signed_token(tok, candidate, now=0).actor, "a")
+
+    def test_verify_secret_utf8_boundary_and_none_type_error(self) -> None:
+        tok = tokens.mint_signed_token("a", ["r"], "é" * 8, now=0)
+        self.assertEqual(tokens.verify_signed_token(tok, "é" * 8, now=0).actor, "a")
+        for short in ("x" * 15, b"x" * 15, bytearray(b"x" * 15), memoryview(b"x" * 15), "é" * 7 + "a", "", b""):
+            with self.subTest(secret=short):
+                with self.assertRaisesRegex(ValueError, "at least 16 bytes"):
+                    tokens.verify_signed_token(tok, short, now=0)
+        with self.assertRaises(TypeError):
+            tokens.verify_signed_token(tok, None, now=0)  # type: ignore[arg-type]
 
     def test_expiry_boundary_is_exclusive(self) -> None:
         tok = tokens.mint_signed_token("a", ["r"], SECRET, ttl_seconds=60, now=1000)
@@ -211,9 +286,33 @@ class VerifySignedTokenCharacterization(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "token expired"):
                     tokens.verify_signed_token(tok, SECRET, now=now)
 
-    def test_iat_is_not_checked_so_future_issued_tokens_verify(self) -> None:
+    def test_default_now_uses_wall_clock_and_zero_now_skips_clock(self) -> None:
+        tok = tokens.mint_signed_token("a", ["r"], SECRET, ttl_seconds=60, now=1000)
+        with mock.patch.object(tokens.time, "time", return_value=1059.9) as clock:
+            self.assertEqual(tokens.verify_signed_token(tok, SECRET).actor, "a")
+        clock.assert_called_once()
+        with mock.patch.object(tokens.time, "time", return_value=1060.0):
+            with self.assertRaisesRegex(ValueError, "token expired"):
+                tokens.verify_signed_token(tok, SECRET)
+        with mock.patch.object(tokens.time, "time", side_effect=AssertionError("clock should not be called")):
+            self.assertEqual(tokens.verify_signed_token(tok, SECRET, now=0).actor, "a")
+
+    def test_zero_and_negative_exp_boundaries(self) -> None:
+        tok_zero = _forge(_payload(exp=0))
+        self.assertEqual(tokens.verify_signed_token(tok_zero, SECRET, now=-1).actor, "alice")
+        with self.assertRaisesRegex(ValueError, "token expired"):
+            tokens.verify_signed_token(tok_zero, SECRET, now=0)
+
+        tok_neg = _forge(_payload(exp=-10))
+        self.assertEqual(tokens.verify_signed_token(tok_neg, SECRET, now=-11).actor, "alice")
+        with self.assertRaisesRegex(ValueError, "token expired"):
+            tokens.verify_signed_token(tok_neg, SECRET, now=-10)
+
+    def test_iat_is_not_checked_so_future_missing_or_non_int_iat_verifies(self) -> None:
         tok = tokens.mint_signed_token("a", ["r"], SECRET, now=5000)
         self.assertEqual(tokens.verify_signed_token(tok, SECRET, now=0).actor, "a")
+        self.assertEqual(tokens.verify_signed_token(_forge(_payload(iat=_DROP)), SECRET, now=1000).actor, "alice")
+        self.assertEqual(tokens.verify_signed_token(_forge(_payload(iat="later")), SECRET, now=1000).actor, "alice")
 
     def test_non_string_or_wrong_segment_count(self) -> None:
         for bad in (None, 123, b"a.b.c", "", "a.b", "a.b.c.d", "...", "abc"):
@@ -233,15 +332,31 @@ class VerifySignedTokenCharacterization(unittest.TestCase):
             f".{p}.{s}",
             f"{h}..{s}",
             f"{h}.{p}.",
+            f" {good}",
+            f"{good} ",
+            f"{good}\n",
             f"{h}=.{p}.{s}",
+            f"{bad_utf8}.{p}.{s}",
             f"{_seg(b'not json')}.{p}.{s}",
             f"{h}.{_seg(b'{')}.{s}",
             f"{h}.{bad_utf8}.{s}",
             f"{h}.{p}.A",
+            f"{h}.{p}.!",
         ):
             with self.subTest(token=bad):
                 with self.assertRaisesRegex(ValueError, "^malformed token payload: "):
                     tokens.verify_signed_token(bad, SECRET, now=0)
+
+    def test_header_extra_fields_allowed_when_signed_and_tampered_header_fails_signature(self) -> None:
+        extra_header = {"alg": "HS256", "typ": "PRESCAN-RBAC", "kid": "k1"}
+        signed = _forge(_payload(), header=extra_header)
+        self.assertEqual(tokens.verify_signed_token(signed, SECRET, now=1000).actor, "alice")
+
+        good = tokens.mint_signed_token("a", ["r"], SECRET, now=0)
+        _, p, s = good.split(".")
+        rewritten_h = _seg(b'{"alg": "HS256", "typ": "PRESCAN-RBAC"}')
+        with self.assertRaisesRegex(ValueError, "invalid token signature"):
+            tokens.verify_signed_token(f"{rewritten_h}.{p}.{s}", SECRET, now=0)
 
     def test_unsupported_header(self) -> None:
         p = _payload()

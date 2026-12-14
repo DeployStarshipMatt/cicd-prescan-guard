@@ -8,19 +8,25 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import audit_trail  # noqa: E402
+import auth_rbac_guard  # noqa: E402
+import contract_schemas  # noqa: E402
 import prescan_guard  # noqa: E402
 import rate_limit_guard  # noqa: E402
+import secrets_ip_guard  # noqa: E402
 
 
 class TestPullRequestTargetLineCharacterization(unittest.TestCase):
@@ -139,6 +145,52 @@ class TestSarifCharacterization(unittest.TestCase):
                 },
             )
 
+    def test_sarif_adapter_and_contract_validation_handle_boundaries_and_fallback(self) -> None:
+        adapter = prescan_guard.SarifExportAdapter()
+        edge_findings = [
+            {"ruleId": "NSA-GHA-01", "severity": ["unhashable"], "file": "a.yml", "line": True, "message": "bool-t"},
+            {"ruleId": "NSA-GHA-02", "severity": {"bad": 1}, "file": "b.yml", "line": False, "message": "bool-f"},
+            {"ruleId": "NSA-TLS-01", "severity": "low", "file": "c.py", "line": "not-a-num", "message": "nan"},
+            {"ruleId": "NSA-WS-01", "severity": "high", "file": "d.py", "line": "   ", "message": "blank"},
+            {"ruleId": "NSA-SEC-01", "severity": "critical", "file": "e.py", "line": {"x": 1}, "message": "obj"},
+        ]
+        rendered = adapter.render({"findings": edge_findings})
+        self.assertEqual(contract_schemas.validate_sarif_report(rendered), [])
+        self.assertEqual(adapter.validate(rendered), [])
+        self.assertEqual(
+            [(r["level"], r["locations"][0]["physicalLocation"]["region"]["startLine"]) for r in rendered["runs"][0]["results"]],
+            [("warning", 1), ("warning", 1), ("note", 1), ("error", 1), ("error", 1)],
+        )
+        # Non-dict or non-list findings degrade cleanly to empty results.
+        self.assertEqual(adapter.render({"findings": "bad"})["runs"][0]["results"], [])
+
+        # Contract validators fail closed on malformed inputs both with and without contract_schemas.
+        bad_report = {"status": "BOGUS", "findings": "not-a-list"}
+        bad_sarif = {"version": "2.0", "runs": []}
+        self.assertTrue(prescan_guard.validate_report_contract(bad_report))
+        self.assertTrue(prescan_guard.validate_sarif_contract(bad_sarif))
+        with mock.patch.object(prescan_guard, "contract_schemas", None):
+            self.assertEqual(prescan_guard.validate_report_contract("nope"), ["Report must be a JSON object"])
+            self.assertTrue(prescan_guard.validate_report_contract(bad_report))
+            self.assertEqual(prescan_guard.validate_sarif_contract("nope"), ["SARIF payload must be a JSON object"])
+            self.assertTrue(prescan_guard.validate_sarif_contract(bad_sarif))
+            self.assertEqual(prescan_guard.validate_sarif_contract(rendered), [])
+
+        # Adapter.write writes UTF-8 LF JSON; CLI --sarif rejects blank and NUL paths with exit 2.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            report = prescan_guard.run_prescan(repo, mode="full")
+            self.assertEqual(contract_schemas.validate_prescan_report(report), [])
+            self.assertEqual(prescan_guard.validate_report_contract(report), [])
+            out_path = adapter.write(repo, "reports/out.sarif", report)
+            self.assertEqual(contract_schemas.validate_sarif_report(json.loads(out_path.read_text(encoding="utf-8"))), [])
+
+            for bad_sarif_arg in ("   ", "out\x00.sarif"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    prescan_guard.main(["--repo", str(repo), "--sarif", bad_sarif_arg])
+                self.assertEqual(cm.exception.code, 2)
+
 
 class TestRulesQuotaAndPolicyPathCharacterization(unittest.TestCase):
     """Pin RULES table structure, file-quota enforcement, config exemptions, and policy-path resolution."""
@@ -231,7 +283,7 @@ class TestRulesQuotaAndPolicyPathCharacterization(unittest.TestCase):
             ("--verify-rim", "--no-verify-rim", prescan_guard.DEFAULT_RIM_MANIFEST, prescan_guard._rim_path_to_verify),
             ("--denylist", "--no-denylist", prescan_guard.DEFAULT_DENYLIST_FILE, prescan_guard._denylist_path_to_use),
             ("--rate-limit-config", "--no-rate-limit-config", prescan_guard.DEFAULT_QUOTA_FILE, prescan_guard._quota_config_path_to_use),
-            ("--rbac-policy", "--no-rbac-policy", ".prescan-rbac.json", prescan_guard._rbac_policy_path_to_use),
+            ("--rbac-policy", "--no-rbac-policy", auth_rbac_guard.DEFAULT_RBAC_POLICY_FILE, prescan_guard._rbac_policy_path_to_use),
         )
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
@@ -257,6 +309,121 @@ class TestRulesQuotaAndPolicyPathCharacterization(unittest.TestCase):
                         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
                             resolver(ap, ap.parse_args([flag, bad]), repo)
                         self.assertEqual(cm.exception.code, 2)
+
+
+class TestCompanionGuardSeamsCharacterization(unittest.TestCase):
+    """Pin shared companion-module seams (denylist, RBAC, audit trail) and fail-closed errors."""
+
+    def test_denylist_loader_seam_matches_real_config_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_file = root / ".prescan-denylist.json"
+            other_file = root / "other.json"
+            cfg_file.write_text('{"terms": ["forbidden-token"]}\n', encoding="utf-8")
+            other_file.write_text("{}\n", encoding="utf-8")
+
+            self.assertIsNone(prescan_guard._load_denylist(None))
+            loaded = prescan_guard._load_denylist(cfg_file)
+            self.assertIsInstance(loaded, secrets_ip_guard.DenylistConfig)
+            self.assertTrue(prescan_guard._is_denylist_config_file(cfg_file, loaded))
+            self.assertFalse(prescan_guard._is_denylist_config_file(other_file, loaded))
+
+            bad_cfg = root / "bad.json"
+            bad_cfg.write_text("{not-json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                prescan_guard._load_denylist(bad_cfg)
+
+            with mock.patch.object(prescan_guard, "secrets_ip_guard", None):
+                with self.assertRaisesRegex(ValueError, "secrets_ip_guard"):
+                    prescan_guard._load_denylist(cfg_file)
+
+    def test_rbac_seam_allows_authorized_and_fails_closed_on_denial_or_missing_module(self) -> None:
+        ap = prescan_guard._build_arg_parser()
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo-repo"
+            repo.mkdir()
+            # No policy present -> allowed.
+            self.assertIsNone(prescan_guard._enforce_rbac(ap, ap.parse_args([]), repo, "scan:run"))
+
+            policy_file = repo / auth_rbac_guard.DEFAULT_RBAC_POLICY_FILE
+            policy_file.write_text(
+                json.dumps(
+                    {
+                        "roles": {"scanner": ["scan:run"]},
+                        "bindings": [{"actor": "ci-bot", "roles": ["scanner"], "resources": ["repo:demo-repo"]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(prescan_guard._enforce_rbac(ap, ap.parse_args(["--actor", "ci-bot"]), repo, "scan:run"))
+            deny_anon = prescan_guard._enforce_rbac(ap, ap.parse_args([]), repo, "scan:run")
+            self.assertIsNotNone(deny_anon)
+            self.assertIn("RBAC denied", deny_anon or "")
+            deny_action = prescan_guard._enforce_rbac(ap, ap.parse_args(["--actor", "ci-bot"]), repo, "rim:generate")
+            self.assertIsNotNone(deny_action)
+            self.assertIn("RBAC denied", deny_action or "")
+
+            with mock.patch.object(prescan_guard, "auth_rbac_guard", None):
+                err = prescan_guard._enforce_rbac(ap, ap.parse_args(["--actor", "ci-bot"]), repo, "scan:run")
+                self.assertIn("auth_rbac_guard", err or "")
+
+            policy_file.write_text("{invalid", encoding="utf-8")
+            self.assertIsNotNone(prescan_guard._enforce_rbac(ap, ap.parse_args(["--actor", "ci-bot"]), repo, "scan:run"))
+
+    def test_audit_trail_seam_writes_contract_valid_chain_and_fails_closed(self) -> None:
+        ap = prescan_guard._build_arg_parser()
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo-repo"
+            repo.mkdir()
+            self.assertIsNone(
+                prescan_guard._record_audit_event(ap, ap.parse_args([]), repo, action="scan:run", outcome="PASS")
+            )
+
+            log_path = repo / "audit.jsonl"
+            err = prescan_guard._record_audit_event(
+                ap,
+                ap.parse_args(["--audit-log", "audit.jsonl", "--actor", "ci-bot"]),
+                repo,
+                action="scan:run",
+                outcome="PASS",
+                details={"findingCount": 0},
+            )
+            self.assertIsNone(err)
+            self.assertTrue(audit_trail.verify_log(log_path).ok)
+            entry = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual((entry["seq"], entry["actor"], entry["action"], entry["outcome"]), (1, "ci-bot", "scan:run", "PASS"))
+            self.assertEqual(entry["prevHash"], audit_trail.GENESIS_PREV_HASH)
+            contract_view = {
+                "seq": entry["seq"],
+                "prev_hash": entry["prevHash"],
+                "entry_hash": entry["entryHash"],
+                "action": entry["action"],
+                "timestamp_utc": entry["timestampUtc"],
+            }
+            self.assertEqual(contract_schemas.validate_audit_event(contract_view), [])
+
+            # Symlink audit log fails closed.
+            sym_log = repo / "sym.jsonl"
+            os.symlink(repo / "target.jsonl", sym_log)
+            sym_err = prescan_guard._record_audit_event(
+                ap, ap.parse_args(["--audit-log", "sym.jsonl"]), repo, action="scan:run", outcome="PASS"
+            )
+            self.assertIsNotNone(sym_err)
+
+            # Missing audit_trail module fails closed.
+            with mock.patch.object(prescan_guard, "audit_trail", None):
+                mod_err = prescan_guard._record_audit_event(
+                    ap, ap.parse_args(["--audit-log", "audit.jsonl"]), repo, action="scan:run", outcome="PASS"
+                )
+                self.assertIn("audit_trail", mod_err or "")
+
+            # Blank and NUL audit paths exit 2 via argparse.
+            for bad in ("   ", "audit\x00.jsonl"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                    prescan_guard._record_audit_event(
+                        ap, ap.parse_args(["--audit-log", bad]), repo, action="scan:run", outcome="PASS"
+                    )
+                self.assertEqual(cm.exception.code, 2)
 
 
 if __name__ == "__main__":

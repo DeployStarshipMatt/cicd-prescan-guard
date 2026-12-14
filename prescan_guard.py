@@ -1213,11 +1213,30 @@ def _sarif_rule(rule_id: str, meta: dict[str, object]) -> dict:
     }
 
 
+def _coerce_sarif_line(raw: object) -> int:
+    """Coerce a finding line number to a positive 1-based integer (rejecting bools and non-numeric text)."""
+    if isinstance(raw, bool) or raw is None:
+        return 1
+    if isinstance(raw, int):
+        return max(1, raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return 1
+        try:
+            return max(1, int(text))
+        except ValueError:
+            return 1
+    return 1
+
+
 def _sarif_result(finding: dict) -> dict:
-    line_no = max(1, int(finding.get("line", 1) or 1))
+    line_no = _coerce_sarif_line(finding.get("line", 1))
+    raw_sev = finding.get("severity", "medium")
+    level = _SARIF_SEVERITY_TO_LEVEL.get(raw_sev, "warning") if isinstance(raw_sev, str) else "warning"
     return {
         "ruleId": finding["ruleId"],
-        "level": _SARIF_SEVERITY_TO_LEVEL.get(finding.get("severity", "medium"), "warning"),
+        "level": level,
         "message": {"text": finding["message"]},
         "locations": [
             {
@@ -1230,25 +1249,97 @@ def _sarif_result(finding: dict) -> dict:
     }
 
 
+def validate_report_contract(report: object) -> list[str]:
+    """Validate a prescan report against contract_schemas when available, else perform basic shape checks."""
+    if contract_schemas is not None:
+        return contract_schemas.validate_prescan_report(report)
+    if not isinstance(report, dict):
+        return ["Report must be a JSON object"]
+    errors: list[str] = []
+    if not isinstance(report.get("findings"), list):
+        errors.append("findings must be a list")
+    if report.get("status") not in ("PASS", "WARN", "FAIL"):
+        errors.append("status must be one of ['FAIL', 'PASS', 'WARN']")
+    return errors
+
+
+def validate_sarif_contract(payload: object) -> list[str]:
+    """Validate a SARIF v2.1.0 payload against contract_schemas when available, else perform basic shape checks."""
+    if contract_schemas is not None:
+        return contract_schemas.validate_sarif_report(payload)
+    if not isinstance(payload, dict):
+        return ["SARIF payload must be a JSON object"]
+    errors: list[str] = []
+    if payload.get("version") != "2.1.0":
+        errors.append("SARIF version must be '2.1.0'")
+    runs = payload.get("runs")
+    if not isinstance(runs, list) or not runs:
+        errors.append("SARIF runs must be a non-empty list")
+    return errors
+
+
+class SarifExportAdapter:
+    """Typed adapter seam for rendering, validating, and writing OASIS SARIF v2.1.0 reports."""
+
+    def __init__(
+        self,
+        *,
+        schema_uri: str = _SARIF_SCHEMA_URI,
+        info_uri: str = _SARIF_INFO_URI,
+        tool_name: str = "cicd-prescan-guard",
+        tool_version: str | None = None,
+    ) -> None:
+        self.schema_uri = schema_uri
+        self.info_uri = info_uri
+        self.tool_name = tool_name
+        self.tool_version = tool_version
+
+    def render(self, report: dict) -> dict:
+        """Convert a prescan report into an OASIS SARIF v2.1.0 dictionary."""
+        findings = report.get("findings", []) if isinstance(report, dict) else []
+        if not isinstance(findings, list):
+            findings = []
+        version = self.tool_version if self.tool_version is not None else __version__
+        return {
+            "$schema": self.schema_uri,
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": self.tool_name,
+                            "version": version,
+                            "informationUri": self.info_uri,
+                            "rules": [_sarif_rule(rule_id, meta) for rule_id, meta in RULES.items()],
+                        }
+                    },
+                    "results": [_sarif_result(f) for f in findings],
+                }
+            ],
+        }
+
+    def validate(self, payload: object) -> list[str]:
+        """Validate a rendered SARIF payload against the SARIF v2.1.0 contract."""
+        return validate_sarif_contract(payload)
+
+    def write(self, repo: Path, value: str, report: dict) -> Path:
+        """Render, validate, and write a SARIF v2.1.0 report to disk."""
+        sarif_payload = self.render(report)
+        errors = self.validate(sarif_payload)
+        if errors:
+            raise ValueError(f"Generated SARIF payload failed contract validation: {'; '.join(errors)}")
+        sarif_out = _output_path(repo, value)
+        sarif_out.parent.mkdir(parents=True, exist_ok=True)
+        sarif_out.write_text(json.dumps(sarif_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+        return sarif_out
+
+
+_DEFAULT_SARIF_ADAPTER = SarifExportAdapter()
+
+
 def to_sarif(report: dict) -> dict:
     """Convert a prescan report into OASIS SARIF v2.1.0 for GitHub Code Scanning."""
-    return {
-        "$schema": _SARIF_SCHEMA_URI,
-        "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "cicd-prescan-guard",
-                        "version": __version__,
-                        "informationUri": _SARIF_INFO_URI,
-                        "rules": [_sarif_rule(rule_id, meta) for rule_id, meta in RULES.items()],
-                    }
-                },
-                "results": [_sarif_result(f) for f in report.get("findings", [])],
-            }
-        ],
-    }
+    return _DEFAULT_SARIF_ADAPTER.render(report)
 
 
 def _load_denylist(denylist_path: Path | None) -> object | None:
@@ -1597,9 +1688,7 @@ def _record_audit_event(
 
 
 def _write_sarif(repo: Path, value: str, report: dict) -> None:
-    sarif_out = _output_path(repo, value)
-    sarif_out.parent.mkdir(parents=True, exist_ok=True)
-    sarif_out.write_text(json.dumps(to_sarif(report), indent=2) + "\n", encoding="utf-8", newline="\n")
+    _DEFAULT_SARIF_ADAPTER.write(repo, value, report)
 
 
 def _print_text_report(report: dict, git_diff: str) -> None:
@@ -1639,6 +1728,8 @@ def _generate_rim_and_audit(ap: argparse.ArgumentParser, args: argparse.Namespac
 
 def _scan_and_report(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> int:
     """Run the scan with the resolved policy files, audit it, write SARIF and the report, and pick the exit code."""
+    if args.sarif:
+        _require_path_arg(ap, "--sarif", args.sarif)
     rim_path = _rim_path_to_verify(ap, args, repo)
     denylist_path = _denylist_path_to_use(ap, args, repo)
     quota_config_path = _quota_config_path_to_use(ap, args, repo)

@@ -468,6 +468,49 @@ class VerifySignedTokenCharacterization(unittest.TestCase):
         self.assertIs(auth_rbac_guard.mint_signed_token, tokens.mint_signed_token)
         self.assertIs(auth_rbac_guard.verify_signed_token, tokens.verify_signed_token)
 
+    def test_unicode_fields_roundtrip_intact(self) -> None:
+        tok = tokens.mint_signed_token(
+            "  ren\u00e9e  ",
+            [" \u00e9diteur ", "auditor"],
+            SECRET,
+            resources=[" repo:org/\u03b1-* "],
+            now=1000,
+            token_id="jti-\u2713",
+        )
+        principal = tokens.verify_signed_token(tok, SECRET, now=1001)
+        self.assertEqual(
+            principal,
+            tokens.Principal("ren\u00e9e", ("\u00e9diteur", "auditor"), ("repo:org/\u03b1-*",), "jti-\u2713"),
+        )
+
+    def test_non_numeric_now_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            tokens.mint_signed_token("alice", ["viewer"], SECRET, now="not-a-timestamp")  # type: ignore[arg-type]
+        tok = tokens.mint_signed_token("alice", ["viewer"], SECRET, now=1000)
+        with self.assertRaises(ValueError):
+            tokens.verify_signed_token(tok, SECRET, now="not-a-timestamp")  # type: ignore[arg-type]
+
+    def test_additional_header_payload_res_and_jti_edge_types_fail_closed(self) -> None:
+        base_payload = _payload()
+        for header in (None, 123, {"typ": "PRESCAN-RBAC"}):
+            with self.subTest(header=header):
+                tok = _sign(_json_seg(header), _json_seg(base_payload))
+                with self.assertRaisesRegex(ValueError, "unsupported token header"):
+                    tokens.verify_signed_token(tok, SECRET, now=1000)
+
+        for non_obj_payload in (True, False):
+            with self.subTest(payload=non_obj_payload):
+                with self.assertRaisesRegex(ValueError, "token payload must be a JSON object"):
+                    tokens.verify_signed_token(_forge(non_obj_payload), SECRET, now=1000)
+
+        for bad_res in (["*", "   "], {"*": 1}):
+            with self.subTest(res=bad_res):
+                with self.assertRaisesRegex(ValueError, "token missing valid 'res'"):
+                    tokens.verify_signed_token(_forge(_payload(res=bad_res)), SECRET, now=1000)
+
+        with self.assertRaisesRegex(ValueError, "token 'jti' must be a string"):
+            tokens.verify_signed_token(_forge(_payload(jti=False)), SECRET, now=1000)
+
 
 if __name__ == "__main__":
     unittest.main()

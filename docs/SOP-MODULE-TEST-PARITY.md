@@ -29,7 +29,7 @@ Automated CI enforcement runs on every `push` to `main`, every `pull_request`, a
    - Add any new root module imported by shipped scanner/companion code to `[tool.setuptools].py-modules` in [`pyproject.toml`](../pyproject.toml).
    - If the module is imported directly or transitively by [`prescan_guard.py`](../prescan_guard.py), add it to [`install_prescan_guard.py`](../install_prescan_guard.py) and verify [`tests/test_installer_companion_imports.py`](../tests/test_installer_companion_imports.py).
 3. **Add direct characterization & negative-path tests:**
-   - Create or update `tests/test_<module>.py` importing the module directly (for example [`tests/test_auth_rbac_tokens.py`](../tests/test_auth_rbac_tokens.py) lines 1–516 for [`auth_rbac_tokens.py`](../auth_rbac_tokens.py) lines 21–141, and [`tests/test_contract_schemas_helpers.py`](../tests/test_contract_schemas_helpers.py) for [`contract_schemas_helpers.py`](../contract_schemas_helpers.py)).
+   - Create or update `tests/test_<module>.py` importing the module directly (for example [`tests/test_auth_rbac_tokens.py`](../tests/test_auth_rbac_tokens.py) lines 1–636 for [`auth_rbac_tokens.py`](../auth_rbac_tokens.py) lines 21–141, and [`tests/test_contract_schemas_helpers.py`](../tests/test_contract_schemas_helpers.py) for [`contract_schemas_helpers.py`](../contract_schemas_helpers.py)).
    - Pin happy paths, input validation order, type/boundary rejections (booleans vs ints, empty/whitespace/NUL strings, malformed payloads, symlinks/containment), and build any synthetic secret strings at runtime so [`tests/test_publishable_tree.py`](../tests/test_publishable_tree.py) passes.
 4. **Run the verification gate locally:**
    ```bash

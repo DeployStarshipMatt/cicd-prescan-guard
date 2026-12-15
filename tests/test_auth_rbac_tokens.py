@@ -117,6 +117,18 @@ class Base64UrlHelpersCharacterization(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     tokens._b64url_decode(bad)  # type: ignore[arg-type]
 
+    def test_encode_buffer_types_and_decode_control_or_padding_edges(self) -> None:
+        self.assertEqual(tokens._b64url_encode(bytearray(b"\xfb\xff")), "-_8")
+        self.assertEqual(tokens._b64url_encode(memoryview(b"\xfb\xff")), "-_8")
+        for bad_raw in ("AA", None):
+            with self.subTest(raw=bad_raw):
+                with self.assertRaises(TypeError):
+                    tokens._b64url_encode(bad_raw)  # type: ignore[arg-type]
+        for bad_seg in ("AA\x00", " AA", "AA ", "AA\r", "\u00e9", "=", "=="):
+            with self.subTest(segment=bad_seg):
+                with self.assertRaisesRegex(ValueError, "malformed base64url token segment"):
+                    tokens._b64url_decode(bad_seg)
+
 
 class MintSignedTokenCharacterization(unittest.TestCase):
     def _parts(self, tok: str) -> tuple[dict, dict, bytes]:
@@ -250,6 +262,27 @@ class MintSignedTokenCharacterization(unittest.TestCase):
             with self.subTest(expected=expected):
                 with self.assertRaisesRegex(ValueError, expected):
                     tokens.mint_signed_token(*args, **kwargs)
+
+    def test_resource_string_token_id_whitespace_and_degenerate_now_secret(self) -> None:
+        _, payload, _ = self._parts(tokens.mint_signed_token("a", ["r"], SECRET, resources="ab", now=-0.9, token_id="  j-1  "))
+        self.assertEqual(payload["res"], ["a", "b"])
+        self.assertEqual((payload["iat"], payload["exp"]), (0, 3600))
+        self.assertEqual(payload["jti"], "  j-1  ")
+        with self.assertRaisesRegex(ValueError, "at least 16 bytes"):
+            tokens.mint_signed_token("a", ["r"], "short", now="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            tokens.mint_signed_token("a", ["r"], SECRET, now=float("nan"))  # type: ignore[arg-type]
+        for bad_inf in (float("inf"), float("-inf")):
+            with self.assertRaises(OverflowError):
+                tokens.mint_signed_token("a", ["r"], SECRET, now=bad_inf)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            tokens.mint_signed_token("a", ["r"], SECRET, now=[])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            tokens.mint_signed_token("a", ["r"], -1)  # type: ignore[arg-type]
+        with self.assertRaises(UnicodeEncodeError):
+            tokens.mint_signed_token("a", ["r"], "\ud800" * 16)
+        with self.assertRaises(TypeError):
+            tokens.mint_signed_token("a", ["r"], SECRET, now=0, token_id=object())  # type: ignore[arg-type]
 
 
 class VerifySignedTokenCharacterization(unittest.TestCase):
@@ -510,6 +543,93 @@ class VerifySignedTokenCharacterization(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "token 'jti' must be a string"):
             tokens.verify_signed_token(_forge(_payload(jti=False)), SECRET, now=1000)
+
+    def test_format_precedes_secret_and_segment_decoding_precedes_header(self) -> None:
+        for bad_tok, bad_sec in (("bad", "x" * 5), (None, None)):
+            with self.subTest(token=bad_tok, secret=bad_sec):
+                with self.assertRaisesRegex(ValueError, "invalid token format"):
+                    tokens.verify_signed_token(bad_tok, bad_sec)  # type: ignore[arg-type]
+        bad_hdr = _json_seg({"alg": "none", "typ": "PRESCAN-RBAC"})
+        for malformed in (f"{bad_hdr}.{_seg(b'{')}.{_seg(bytes(32))}", f"{bad_hdr}.{_json_seg(_payload())}.!"):
+            with self.subTest(token=malformed):
+                with self.assertRaisesRegex(ValueError, "^malformed token payload: "):
+                    tokens.verify_signed_token(malformed, SECRET, now=1000)
+
+    def test_header_case_whitespace_and_signature_tamper_invariants(self) -> None:
+        for hdr in (
+            {"alg": "hs256", "typ": "PRESCAN-RBAC"},
+            {"alg": "HS256", "typ": "prescan-rbac"},
+            {"alg": " HS256 ", "typ": "PRESCAN-RBAC"},
+            {"alg": "HS256", "typ": " PRESCAN-RBAC "},
+        ):
+            with self.subTest(header=hdr):
+                with self.assertRaisesRegex(ValueError, "unsupported token header"):
+                    tokens.verify_signed_token(_forge(_payload(), header=hdr), SECRET, now=1000)
+
+        tok = tokens.mint_signed_token("alice", ["viewer"], SECRET, now=1000)
+        h, p, s = tok.split(".")
+        raw_sig = bytearray(tokens._b64url_decode(s))
+        flip_first = bytes([raw_sig[0] ^ 1, *raw_sig[1:]])
+        flip_last = bytes([*raw_sig[:-1], raw_sig[-1] ^ 1])
+        for bad_sig in (flip_first, flip_last, bytes(31), bytes(33), bytes(64)):
+            with self.subTest(sig_len=len(bad_sig)):
+                with self.assertRaisesRegex(ValueError, "invalid token signature"):
+                    tokens.verify_signed_token(f"{h}.{p}.{_seg(bad_sig)}", SECRET, now=1000)
+        with self.assertRaisesRegex(ValueError, "unsupported token header"):
+            tokens.verify_signed_token(f"{p}.{h}.{s}", SECRET, now=1000)
+        with mock.patch.object(tokens.hmac, "compare_digest", wraps=hmac.compare_digest) as cmp_mock:
+            self.assertEqual(tokens.verify_signed_token(tok, SECRET, now=1000).actor, "alice")
+            with self.assertRaisesRegex(ValueError, "invalid token signature"):
+                tokens.verify_signed_token(f"{h}.{p}.{_seg(flip_last)}", SECRET, now=1000)
+        self.assertEqual(cmp_mock.call_count, 2)
+
+    def test_same_second_negative_float_degenerate_now_and_check_order(self) -> None:
+        tok = tokens.mint_signed_token("alice", ["viewer"], SECRET, ttl_seconds=1, now=1000)
+        self.assertEqual(tokens.verify_signed_token(tok, SECRET, now=1000).actor, "alice")
+        self.assertEqual(tokens.verify_signed_token(tok, SECRET, now=1000.999).actor, "alice")
+        with self.assertRaisesRegex(ValueError, "token expired"):
+            tokens.verify_signed_token(tok, SECRET, now=1001)
+
+        tok_zero = _forge(_payload(exp=0))
+        self.assertEqual(tokens.verify_signed_token(tok_zero, SECRET, now=-1.0).actor, "alice")
+        with self.assertRaisesRegex(ValueError, "token expired"):
+            tokens.verify_signed_token(tok_zero, SECRET, now=-0.9)
+
+        with self.assertRaises(ValueError):
+            tokens.verify_signed_token(tok, SECRET, now=float("nan"))  # type: ignore[arg-type]
+        for bad_inf in (float("inf"), float("-inf")):
+            with self.assertRaises(OverflowError):
+                tokens.verify_signed_token(tok, SECRET, now=bad_inf)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            tokens.verify_signed_token(tok, SECRET, now=[])  # type: ignore[arg-type]
+
+        with self.assertRaisesRegex(ValueError, "token missing integer 'exp'"):
+            tokens.verify_signed_token(_forge(_payload(exp="bad")), SECRET, now="bad")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "invalid literal for int"):
+            tokens.verify_signed_token(_forge(_payload(jti=1)), SECRET, now="bad")  # type: ignore[arg-type]
+
+    def test_nonstandard_json_exp_empty_object_jti_verbatim_and_authorize_roundtrip(self) -> None:
+        import auth_rbac_guard
+
+        for raw_exp in (b"Infinity", b"NaN"):
+            raw_payload = b'{"sub":"alice","roles":["viewer"],"res":["*"],"exp":' + raw_exp + b"}"
+            with self.subTest(raw_exp=raw_exp):
+                with self.assertRaisesRegex(ValueError, "token missing integer 'exp'"):
+                    tokens.verify_signed_token(_sign(_json_seg(HEADER), _seg(raw_payload)), SECRET, now=1000)
+        with self.assertRaisesRegex(ValueError, "token missing valid 'sub'"):
+            tokens.verify_signed_token(_forge({}), SECRET, now=1000)
+
+        tok = tokens.mint_signed_token(
+            " alice ", ["developer", "viewer", "developer"], SECRET, resources=["repo:app/*"], now=1000, token_id="  jti-1  "
+        )
+        principal = tokens.verify_signed_token(tok, SECRET, now=1000)
+        self.assertIsInstance(principal.roles, tuple)
+        self.assertIsInstance(principal.resources, tuple)
+        self.assertEqual(principal.roles, ("developer", "viewer", "developer"))
+        self.assertEqual(principal.token_id, "  jti-1  ")
+        self.assertTrue(auth_rbac_guard.authorize(principal, "scan:run", resource="repo:app/api").allowed)
+        self.assertFalse(auth_rbac_guard.authorize(principal, "policy:override", resource="repo:app/api").allowed)
+        self.assertFalse(auth_rbac_guard.authorize(principal, "scan:run", resource="repo:other/api").allowed)
 
 
 if __name__ == "__main__":

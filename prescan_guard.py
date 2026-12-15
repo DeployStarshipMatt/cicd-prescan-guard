@@ -771,6 +771,25 @@ def _rim_finding(file_ref: str, message: str) -> dict:
     return _finding("NSA-RIM-01", "critical", file_ref, 1, message)
 
 
+def _check_relative_output_path(out_path: Path, *, label: str) -> Path:
+    """Reject symlinks, symlinked ancestors, and directories for a relative output path."""
+    cur = Path.cwd().resolve()
+    for part in out_path.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write {label} through symlink path: {out_path}")
+    if cur.is_symlink():
+        raise ValueError(f"Refusing to write {label} to symlink path: {out_path}")
+    if cur.is_dir() or cur.resolve().is_dir():
+        raise ValueError(f"Refusing to write {label} to directory path: {out_path}")
+    return cur
+
+
 def generate_rim(repo: Path, out_path: Path) -> dict:
     entries: dict[str, str] = {}
     for fp in _rim_targets(repo):
@@ -781,10 +800,7 @@ def generate_rim(repo: Path, out_path: Path) -> dict:
     if out_path.is_absolute():
         out_path = _resolve_safe_output_path(repo, str(out_path), label="RIM manifest")
     else:
-        if out_path.is_symlink():
-            raise ValueError(f"Refusing to write RIM manifest to symlink path: {out_path}")
-        if out_path.is_dir():
-            raise ValueError(f"Refusing to write RIM manifest to directory path: {out_path}")
+        out_path = _check_relative_output_path(out_path, label="RIM manifest")
     manifest = {"schemaVersion": "1.0", "algorithm": "sha256", "files": entries}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

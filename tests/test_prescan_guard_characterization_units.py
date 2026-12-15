@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 import audit_trail  # noqa: E402
 import auth_rbac_guard  # noqa: E402
+import backup_recovery  # noqa: E402
 import contract_schemas  # noqa: E402
 import prescan_guard  # noqa: E402
 import prescan_workflow_scanner  # noqa: E402
@@ -198,7 +199,36 @@ class TestSarifCharacterization(unittest.TestCase):
                     prescan_guard.main(["--repo", str(repo), "--sarif", bad_sarif_arg])
                 self.assertEqual(cm.exception.code, 2)
 
-    def test_sarif_line_coercion_malformed_findings_and_safe_output_paths(self) -> None:
+    @staticmethod
+    def _make_sarif_symlink_fixture(td: str, outside_td: str) -> dict[str, Path]:
+        repo = Path(td) / "repo"
+        repo.mkdir()
+        (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        outside_dir = Path(outside_td)
+        victim = outside_dir / "victim.txt"
+        victim.write_text("untouched\n", encoding="utf-8")
+        existing_dir = repo / "existing-dir"
+        existing_dir.mkdir()
+        direct_link = repo / "link.sarif"
+        dangling_link = repo / "dangling.sarif"
+        linked_dir = repo / "linked-dir"
+        abs_link = outside_dir / "abs-link.sarif"
+        repo_alias = Path(td) / "repo-alias"
+        os.symlink(victim, direct_link)
+        os.symlink(outside_dir / "does-not-exist.sarif", dangling_link)
+        os.symlink(outside_dir, linked_dir)
+        os.symlink(victim, abs_link)
+        os.symlink(repo, repo_alias)
+        return {
+            "repo": repo,
+            "outside_dir": outside_dir,
+            "victim": victim,
+            "existing_dir": existing_dir,
+            "abs_link": abs_link,
+            "repo_alias": repo_alias,
+        }
+
+    def test_sarif_line_coercion_and_malformed_findings_render_cleanly(self) -> None:
         adapter = prescan_guard.SarifExportAdapter()
         self.assertFalse(hasattr(prescan_guard, "_output_path"))
         # Non-ASCII digits, underscore-separated numbers, and >4300-digit strings coerce safely to 1; ASCII signs work.
@@ -234,6 +264,8 @@ class TestSarifCharacterization(unittest.TestCase):
         self.assertEqual(rendered["runs"][0]["results"][1]["locations"][0]["physicalLocation"]["region"]["startLine"], 1)
         self.assertEqual(contract_schemas.validate_sarif_report(rendered), [])
 
+    def test_standalone_contract_validators_check_fallback_shapes(self) -> None:
+        rendered = prescan_guard.SarifExportAdapter().render({"findings": []})
         # Standalone fallback validators check findingCount and run/driver shapes when contract_schemas is absent.
         with mock.patch.object(prescan_guard, "contract_schemas", None):
             self.assertEqual(prescan_guard.validate_sarif_contract(rendered), [])
@@ -253,16 +285,12 @@ class TestSarifCharacterization(unittest.TestCase):
                 prescan_guard.validate_report_contract({"status": "PASS", "findings": [], "findingCount": 0}), []
             )
 
-        # Adapter.write and CLI --sarif fail closed on invalid contract, blank/NUL, directory, and symlink targets.
+    def test_sarif_adapter_write_rejects_invalid_contract_blank_nul_and_directories(self) -> None:
+        adapter = prescan_guard.SarifExportAdapter()
         with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            (repo / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            fx = self._make_sarif_symlink_fixture(td, outside_td)
+            repo = fx["repo"]
             report = prescan_guard.run_prescan(repo, mode="full")
-
-            outside_dir = Path(outside_td)
-            victim = outside_dir / "victim.txt"
-            victim.write_text("untouched\n", encoding="utf-8")
 
             bad_adapter = prescan_guard.SarifExportAdapter(tool_name="")
             with self.assertRaisesRegex(ValueError, "contract validation"):
@@ -273,23 +301,17 @@ class TestSarifCharacterization(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     adapter.write(repo, bad_path, report)  # type: ignore[arg-type]
 
-            existing_dir = repo / "existing-dir"
-            existing_dir.mkdir()
-            for dir_target in ("existing-dir", ".", str(existing_dir), str(repo), str(repo.resolve())):
+            for dir_target in ("existing-dir", ".", str(fx["existing_dir"]), str(repo), str(repo.resolve())):
                 with self.subTest(dir_target=dir_target):
                     with self.assertRaisesRegex(ValueError, "directory"):
                         adapter.write(repo, dir_target, report)
 
-            direct_link = repo / "link.sarif"
-            dangling_link = repo / "dangling.sarif"
-            linked_dir = repo / "linked-dir"
-            abs_link = outside_dir / "abs-link.sarif"
-            repo_alias = Path(td) / "repo-alias"
-            os.symlink(victim, direct_link)
-            os.symlink(outside_dir / "does-not-exist.sarif", dangling_link)
-            os.symlink(outside_dir, linked_dir)
-            os.symlink(victim, abs_link)
-            os.symlink(repo, repo_alias)
+    def test_sarif_adapter_and_cli_block_symlink_targets_and_allow_safe_abs_paths(self) -> None:
+        adapter = prescan_guard.SarifExportAdapter()
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
+            fx = self._make_sarif_symlink_fixture(td, outside_td)
+            repo, outside_dir, victim, repo_alias = fx["repo"], fx["outside_dir"], fx["victim"], fx["repo_alias"]
+            report = prescan_guard.run_prescan(repo, mode="full")
 
             for unsafe in (
                 "link.sarif",
@@ -303,7 +325,7 @@ class TestSarifCharacterization(unittest.TestCase):
                 str(repo / "linked-dir" / "nested" / "out.sarif"),
                 str(repo / "sub" / ".." / "linked-dir" / "out.sarif"),
                 str(repo_alias / "linked-dir" / "out.sarif"),
-                str(abs_link),
+                str(fx["abs_link"]),
             ):
                 with self.subTest(unsafe=unsafe):
                     with self.assertRaisesRegex(ValueError, "symlink"):
@@ -325,10 +347,7 @@ class TestSarifCharacterization(unittest.TestCase):
             self.assertFalse((outside_dir / "nested").exists())
 
             # Legitimate absolute paths (inside repo and outside repo, including under OS symlinks like /var or /tmp) work.
-            for safe_abs in (
-                str(repo / "reports" / "abs-in-repo.sarif"),
-                str(outside_dir / "abs-outside.sarif"),
-            ):
+            for safe_abs in (str(repo / "reports" / "abs-in-repo.sarif"), str(outside_dir / "abs-outside.sarif")):
                 with self.subTest(safe_abs=safe_abs):
                     written = adapter.write(repo, safe_abs, report)
                     self.assertEqual(contract_schemas.validate_sarif_report(json.loads(written.read_text(encoding="utf-8"))), [])
@@ -582,7 +601,7 @@ class TestCompanionGuardSeamsCharacterization(unittest.TestCase):
                     )
                 self.assertEqual(cm.exception.code, 2)
 
-    def test_sibling_loader_config_exemption_and_rim_output_path_boundaries(self) -> None:
+    def test_sibling_loader_config_exemption_and_safe_rim_path_boundaries(self) -> None:
         # _load_sibling_module rejects traversal, empty, and non-string module names fail-closed.
         for bad_name in ("", "../prescan_guard", "sub/mod", "a.b", 123):
             self.assertIsNone(prescan_guard._load_sibling_module(bad_name))  # type: ignore[arg-type]
@@ -597,8 +616,7 @@ class TestCompanionGuardSeamsCharacterization(unittest.TestCase):
             target.write_text("safe = 1\n", encoding="utf-8")
             outside = Path(outside_td) / "victim.txt"
             outside.write_text("untouched\n", encoding="utf-8")
-            escaped = real_repo / "escaped.py"
-            os.symlink(outside, escaped)
+            os.symlink(outside, real_repo / "escaped.py")
 
             # _is_config_source_file ignores non-string, blank, and NUL source_path attributes safely.
             for bad_cfg in (
@@ -610,20 +628,27 @@ class TestCompanionGuardSeamsCharacterization(unittest.TestCase):
                 self.assertFalse(prescan_guard._is_config_source_file(target, bad_cfg))
 
             # _resolve_safe_rim_path handles unresolved symlinked repo roots while blocking escapes.
-            self.assertEqual(
-                prescan_guard._resolve_safe_rim_path(repo_alias, "prescan_guard.py"),
-                target.resolve(),
-            )
+            self.assertEqual(prescan_guard._resolve_safe_rim_path(repo_alias, "prescan_guard.py"), target.resolve())
             for bad_rel in ("", ".", "../outside", "a\\b.py", "bad\x00.py", "escaped.py", 123):
                 self.assertIsNone(prescan_guard._resolve_safe_rim_path(repo_alias, bad_rel))
 
-            # generate_rim and CLI --generate-rim refuse symlink, symlinked-ancestor, and directory output paths cleanly.
+    def test_generate_rim_and_cli_reject_symlink_and_directory_output_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
+            real_repo = Path(td) / "real-repo"
+            real_repo.mkdir()
+            (real_repo / "prescan_guard.py").write_text("safe = 1\n", encoding="utf-8")
+            outside = Path(outside_td) / "victim.txt"
+            outside.write_text("untouched\n", encoding="utf-8")
+
             rim_link = real_repo / "rim-link.json"
+            rim_dangling = real_repo / "dangling.json"
             rim_linked_dir = real_repo / "rim-linked-dir"
             rim_dir = real_repo / "rim-dir"
             rim_dir.mkdir()
             os.symlink(outside, rim_link)
+            os.symlink(Path(outside_td) / "missing.json", rim_dangling)
             os.symlink(Path(outside_td), rim_linked_dir)
+
             with self.assertRaisesRegex(ValueError, "symlink"):
                 prescan_guard.generate_rim(real_repo, rim_link)
             with self.assertRaisesRegex(ValueError, "symlink"):
@@ -632,6 +657,27 @@ class TestCompanionGuardSeamsCharacterization(unittest.TestCase):
                 prescan_guard.generate_rim(real_repo, real_repo.resolve() / "rim-linked-dir" / "out.json")
             with self.assertRaisesRegex(ValueError, "directory"):
                 prescan_guard.generate_rim(real_repo, rim_dir)
+
+            # Relative output paths with symlinked ancestor directories and nonexistent-parent '..' traversal fail closed.
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(real_repo)
+                for bad_rel_symlink in (
+                    Path("rim-linked-dir/out.json"),
+                    Path("rim-link.json"),
+                    Path("sub/../rim-linked-dir/out.json"),
+                    Path("sub/../rim-link.json"),
+                    Path("sub/../dangling.json"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        prescan_guard.generate_rim(real_repo, bad_rel_symlink)
+                for bad_rel_dir in (Path("rim-dir"), Path("sub/../rim-dir")):
+                    with self.assertRaisesRegex(ValueError, "directory"):
+                        prescan_guard.generate_rim(real_repo, bad_rel_dir)
+                self.assertFalse((real_repo / "sub").exists())
+            finally:
+                os.chdir(prev_cwd)
+
             for bad_rim in (
                 "rim-link.json",
                 "rim-linked-dir/out.json",
@@ -646,19 +692,64 @@ class TestCompanionGuardSeamsCharacterization(unittest.TestCase):
                 self.assertIn("cicd-prescan-guard error:", err_buf.getvalue())
             self.assertEqual(outside.read_text(encoding="utf-8"), "untouched\n")
             self.assertFalse((Path(outside_td) / "out.json").exists())
+            self.assertFalse((Path(outside_td) / "missing.json").exists())
 
-            # Workflow scanner seam parity and fail-closed missing-module behavior.
-            wf_dir = real_repo / ".github" / "workflows"
+    def test_workflow_scanner_and_backup_recovery_companion_seams(self) -> None:
+        self.assertIs(prescan_guard.backup_recovery, backup_recovery)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wf_dir = repo / ".github" / "workflows"
             wf_dir.mkdir(parents=True)
             wf_text = "name: ci\non: push\n"
             (wf_dir / "ci.yml").write_text(wf_text, encoding="utf-8")
             self.assertEqual(
-                prescan_guard.scan_github_workflows(real_repo),
+                prescan_guard.scan_github_workflows(repo),
                 prescan_workflow_scanner.scan_workflow_text(".github/workflows/ci.yml", wf_text),
             )
             with mock.patch.object(prescan_guard, "prescan_workflow_scanner", None):
                 with self.assertRaisesRegex(ValueError, "prescan_workflow_scanner"):
-                    prescan_guard.scan_github_workflows(real_repo)
+                    prescan_guard.scan_github_workflows(repo)
+
+            # Backup recovery companion snapshots a generated RIM manifest and satisfies contract_schemas.
+            rim_path = repo / prescan_guard.DEFAULT_RIM_MANIFEST
+            prescan_guard.generate_rim(repo, rim_path)
+            backup_dir = Path(td) / "backups"
+            result = prescan_guard.backup_recovery.create_backup([rim_path], backup_dir, label="rim")
+            self.assertEqual(contract_schemas.validate_backup_manifest(result["manifest"]), [])
+            self.assertTrue(prescan_guard.backup_recovery.verify_backup(Path(result["snapshotDir"]))["ok"])
+
+    def test_quota_and_rate_limiter_seams_fail_closed_when_module_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            in_repo_cfg = repo / ".prescan-quotas.json"
+            in_repo_cfg.write_text('{"maxFiles": 5}\n', encoding="utf-8")
+            empty_cfg = repo / "empty-quotas.json"
+            empty_cfg.write_text("{}\n", encoding="utf-8")
+            ext_cfg = Path(td) / "ext-quotas.json"
+            ext_cfg.write_text('{"maxFiles": 5}\n', encoding="utf-8")
+
+            self.assertEqual(prescan_guard._load_quota_tracker(repo, None), (None, prescan_guard.DEFAULT_QUOTA_FILE))
+            self.assertEqual(prescan_guard._load_quota_tracker(repo, empty_cfg), (None, prescan_guard.DEFAULT_QUOTA_FILE))
+            tracker_in, report_in = prescan_guard._load_quota_tracker(repo, in_repo_cfg)
+            self.assertIsInstance(tracker_in, rate_limit_guard.ScanQuotaTracker)
+            self.assertEqual(report_in, ".prescan-quotas.json")
+            tracker_ext, report_ext = prescan_guard._load_quota_tracker(repo, ext_cfg)
+            self.assertIsInstance(tracker_ext, rate_limit_guard.ScanQuotaTracker)
+            self.assertEqual(report_ext, "ext-quotas.json")
+
+            policy = rate_limit_guard.RateLimitPolicy(max_requests=1, window_seconds=60.0)
+            limiter = rate_limit_guard.SlidingWindowRateLimiter(policy)
+            self.assertIsNone(prescan_guard._rate_limit_finding(repo, limiter, ".prescan-quotas.json"))
+            denied = prescan_guard._rate_limit_finding(repo, limiter, ".prescan-quotas.json")
+            self.assertIsNotNone(denied)
+            self.assertEqual(denied["ruleId"], "NSA-RATE-01")  # type: ignore[index]
+
+            with mock.patch.object(prescan_guard, "rate_limit_guard", None):
+                with self.assertRaisesRegex(ValueError, "rate_limit_guard"):
+                    prescan_guard._load_quota_tracker(repo, in_repo_cfg)
+                with self.assertRaisesRegex(ValueError, "rate_limit_guard"):
+                    prescan_guard._rate_limit_finding(repo, limiter, ".prescan-quotas.json")
 
 
 if __name__ == "__main__":

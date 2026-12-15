@@ -24,6 +24,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 def _load_sibling_module(name: str):
     """Load a regular non-symlink sibling .py file without mutating sys.path (safe under python3 -I)."""
+    if not isinstance(name, str) or not name.isidentifier():
+        return None
     sibling = Path(__file__).resolve().with_name(f"{name}.py")
     if not sibling.is_file() or sibling.is_symlink():
         return None
@@ -649,11 +651,14 @@ def _source_line_findings(
 
 def _is_config_source_file(fp: Path, config: object | None) -> bool:
     source_path = getattr(config, "source_path", "") if config is not None else ""
-    if not source_path:
+    if not isinstance(source_path, (str, Path)):
+        return False
+    source_text = str(source_path)
+    if not source_text.strip() or "\x00" in source_text:
         return False
     try:
         return fp.resolve() == Path(source_path).resolve()
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -751,13 +756,13 @@ def _resolve_safe_rim_path(repo_root: Path, rel: object) -> Path | None:
         return None
     if posix.parts[0].endswith(":") or (len(rel) >= 2 and rel[1] == ":"):
         return None
-    candidate = repo_root.joinpath(*posix.parts)
     try:
+        base_root = repo_root.resolve()
+        candidate = base_root.joinpath(*posix.parts)
         resolved = candidate.resolve(strict=False)
-        resolved.relative_to(repo_root)
     except (OSError, ValueError):
         return None
-    if resolved == repo_root:
+    if not resolved.is_relative_to(base_root) or resolved == base_root:
         return None
     return resolved
 
@@ -773,6 +778,13 @@ def generate_rim(repo: Path, out_path: Path) -> dict:
         entries[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
     if not entries:
         raise ValueError("No protected RIM target files found to baseline.")
+    if out_path.is_absolute():
+        out_path = _resolve_safe_output_path(repo, str(out_path), label="RIM manifest")
+    else:
+        if out_path.is_symlink():
+            raise ValueError(f"Refusing to write RIM manifest to symlink path: {out_path}")
+        if out_path.is_dir():
+            raise ValueError(f"Refusing to write RIM manifest to directory path: {out_path}")
     manifest = {"schemaVersion": "1.0", "algorithm": "sha256", "files": entries}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
@@ -867,14 +879,17 @@ def _sarif_rule(rule_id: str, meta: dict[str, object]) -> dict:
 
 
 def _coerce_sarif_line(raw: object) -> int:
-    """Coerce a finding line number to a positive 1-based integer (rejecting bools and non-numeric text)."""
+    """Coerce a finding line number to a positive 1-based integer (rejecting bools, non-ASCII digits, and non-numeric text)."""
     if isinstance(raw, bool) or raw is None:
         return 1
     if isinstance(raw, int):
         return max(1, raw)
     if isinstance(raw, str):
         text = raw.strip()
-        if not text:
+        if not text or not text.isascii():
+            return 1
+        digits = text[1:] if text[0] in ("+", "-") else text
+        if not digits or not digits.isdigit():
             return 1
         try:
             return max(1, int(text))
@@ -887,14 +902,20 @@ def _sarif_result(finding: dict) -> dict:
     line_no = _coerce_sarif_line(finding.get("line", 1))
     raw_sev = finding.get("severity", "medium")
     level = _SARIF_SEVERITY_TO_LEVEL.get(raw_sev, "warning") if isinstance(raw_sev, str) else "warning"
+    raw_rule_id = finding.get("ruleId")
+    raw_message = finding.get("message")
+    raw_file = finding.get("file")
     return {
-        "ruleId": finding["ruleId"],
+        "ruleId": raw_rule_id if isinstance(raw_rule_id, str) else "",
         "level": level,
-        "message": {"text": finding["message"]},
+        "message": {"text": raw_message if isinstance(raw_message, str) else ""},
         "locations": [
             {
                 "physicalLocation": {
-                    "artifactLocation": {"uri": finding["file"], "uriBaseId": "%SRCROOT%"},
+                    "artifactLocation": {
+                        "uri": raw_file if isinstance(raw_file, str) else "",
+                        "uriBaseId": "%SRCROOT%",
+                    },
                     "region": {"startLine": line_no},
                 }
             }
@@ -909,10 +930,18 @@ def validate_report_contract(report: object) -> list[str]:
     if not isinstance(report, dict):
         return ["Report must be a JSON object"]
     errors: list[str] = []
-    if not isinstance(report.get("findings"), list):
+    findings = report.get("findings")
+    if not isinstance(findings, list):
         errors.append("findings must be a list")
     if report.get("status") not in ("PASS", "WARN", "FAIL"):
         errors.append("status must be one of ['FAIL', 'PASS', 'WARN']")
+    finding_count = report.get("findingCount")
+    if finding_count is not None and (
+        isinstance(finding_count, bool)
+        or not isinstance(finding_count, int)
+        or (isinstance(findings, list) and finding_count != len(findings))
+    ):
+        errors.append("findingCount must match len(findings)")
     return errors
 
 
@@ -928,6 +957,18 @@ def validate_sarif_contract(payload: object) -> list[str]:
     runs = payload.get("runs")
     if not isinstance(runs, list) or not runs:
         errors.append("SARIF runs must be a non-empty list")
+        return errors
+    for idx, run in enumerate(runs):
+        if not isinstance(run, dict):
+            errors.append(f"runs[{idx}] must be an object")
+            continue
+        tool = run.get("tool")
+        driver = tool.get("driver") if isinstance(tool, dict) else None
+        name = driver.get("name") if isinstance(driver, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"runs[{idx}].tool.driver.name must be a non-empty string")
+        if not isinstance(run.get("results"), list):
+            errors.append(f"runs[{idx}].results must be a list")
     return errors
 
 
@@ -966,7 +1007,7 @@ class SarifExportAdapter:
                             "rules": [_sarif_rule(rule_id, meta) for rule_id, meta in RULES.items()],
                         }
                     },
-                    "results": [_sarif_result(f) for f in findings],
+                    "results": [_sarif_result(f) for f in findings if isinstance(f, dict)],
                 }
             ],
         }
@@ -977,11 +1018,11 @@ class SarifExportAdapter:
 
     def write(self, repo: Path, value: str, report: dict) -> Path:
         """Render, validate, and write a SARIF v2.1.0 report to disk."""
+        sarif_out = _resolve_safe_output_path(repo, value, label="SARIF output")
         sarif_payload = self.render(report)
         errors = self.validate(sarif_payload)
         if errors:
             raise ValueError(f"Generated SARIF payload failed contract validation: {'; '.join(errors)}")
-        sarif_out = _output_path(repo, value)
         sarif_out.parent.mkdir(parents=True, exist_ok=True)
         sarif_out.write_text(json.dumps(sarif_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
         return sarif_out
@@ -1214,18 +1255,61 @@ def _require_path_arg(ap: argparse.ArgumentParser, flag: str, value: str) -> Non
         ap.error(f"{flag} path is invalid")
 
 
-def _output_path(repo: Path, value: str) -> Path:
-    """Resolve a relative output path against `repo`; an absolute path is used as given."""
-    path = Path(value)
-    return path if path.is_absolute() else (repo / path).resolve()
+def _resolve_safe_output_path(repo: Path, value: str, *, label: str) -> Path:
+    """Resolve an output path while refusing blank/NUL paths, symlinks, and existing directories."""
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
+    raw_path = Path(value)
+    repo_root = repo.resolve()
+
+    rel_to_repo: Path | None = None
+    if raw_path.is_absolute():
+        for prefix in (*reversed(raw_path.parents), raw_path):
+            try:
+                if prefix.resolve() == repo_root:
+                    rel_to_repo = raw_path.relative_to(prefix)
+                    break
+            except (OSError, ValueError):
+                continue
+        if rel_to_repo is None:
+            if raw_path.is_symlink():
+                raise ValueError(f"Refusing to write {label} to symlink path: {value}")
+            if raw_path.is_dir():
+                raise ValueError(f"Refusing to write {label} to directory path: {value}")
+            return raw_path
+    else:
+        rel_to_repo = raw_path
+
+    cur = repo_root
+    has_parent_ref = False
+    for part in rel_to_repo.parts:
+        if part == "..":
+            has_parent_ref = True
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write {label} through symlink path: {value}")
+
+    candidate = repo_root / rel_to_repo
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing to write {label} to symlink path: {value}")
+    if candidate.is_dir():
+        raise ValueError(f"Refusing to write {label} to directory path: {value}")
+    resolved = candidate.resolve()
+    if not has_parent_ref and not resolved.is_relative_to(repo_root):
+        raise ValueError(f"Refusing to write {label} outside repository via symlink: {value}")
+    if resolved.is_dir():
+        raise ValueError(f"Refusing to write {label} to directory path: {value}")
+    return resolved
 
 
 def _generate_rim_command(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> int:
     _require_path_arg(ap, "--generate-rim", args.generate_rim)
-    rim_out = _output_path(repo, args.generate_rim)
     try:
+        rim_out = _resolve_safe_output_path(repo, args.generate_rim, label="RIM manifest")
         rim = generate_rim(repo, rim_out)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"cicd-prescan-guard error: {exc}", file=sys.stderr)
         return 2
     if args.json:
@@ -1411,7 +1495,10 @@ def _scan_and_report(ap: argparse.ArgumentParser, args: argparse.Namespace, repo
         return _cli_error(audit_err)
 
     if args.sarif:
-        _write_sarif(repo, args.sarif, report)
+        try:
+            _write_sarif(repo, args.sarif, report)
+        except (ValueError, OSError) as exc:
+            return _cli_error(exc)
 
     if args.json:
         print(json.dumps(report, indent=2))

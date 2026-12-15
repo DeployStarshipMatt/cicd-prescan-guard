@@ -22,13 +22,14 @@ gh run list --workflow ci.yml --branch main --limit 1
 | Failed step (`.github/workflows/ci.yml`) | What it means |
 | --- | --- |
 | `Bytecode compile check` (lines 29–30) | A syntax error in `prescan_guard.py`, `install_prescan_guard.py`, `secrets_ip_guard.py`, `rate_limit_guard.py`, or unit test suites |
-| `Run full unit & git integration test suite` (lines 32–33) | A scanner rule, `--git-diff`, SARIF/RIM contract, or hook installer regression |
-| `Run secret-scan security check and generate SARIF` (lines 35–38) | The scanner reported a finding in this repository, or `self-scan.sarif` failed the SARIF `2.1.0` / `0`-results assertion |
-| `Send optional CI failure alert` (lines 40–74, `if: ${{ failure() }}`) | `CI_FAILURE_WEBHOOK` is invalid (not `https://`), unreachable, timed out (`10s`), or returned non-`2xx` |
+| `Run module-to-test & packaging parity gate` (lines 32–33) | A root or `scripts/*.py` module lacks a direct active `tests/test_*.py` importer (`MOD-TEST-01`), fails full-tree UTF-8/syntax compilation (`MOD-SYNTAX-01`), violates path containment (`MOD-PATH-01`), breaks `pyproject.toml` packaging closure (`MOD-PKG-01`), or breaks `auth_rbac_tokens.py` characterization coverage (`MOD-AUTH-01`); see [SOP-MODULE-TEST-PARITY.md](SOP-MODULE-TEST-PARITY.md) |
+| `Run full unit & git integration test suite` (lines 35–36) | A scanner rule, `--git-diff`, SARIF/RIM contract, or hook installer regression |
+| `Run secret-scan security check and generate SARIF` (lines 38–41) | The scanner reported a finding in this repository, or `self-scan.sarif` failed the SARIF `2.1.0` / `0`-results assertion |
+| `Send optional CI failure alert` (lines 43–77, `if: ${{ failure() }}`) | `CI_FAILURE_WEBHOOK` is invalid (not `https://`), unreachable, timed out (`10s`), or returned non-`2xx` |
 
 People who use the action at `@main` (or the default-branch checkout in `--with-workflow`) get a bad commit on their next run, so fix it quickly or follow [ROLLBACK.md](ROLLBACK.md).
 
-**Alerts (Observed in `.github/workflows/ci.yml:40-74`):**
+**Alerts (Observed in `.github/workflows/ci.yml:43-77`):**
 
 - **Failure webhook:** On job failure (`if: ${{ failure() }}`), `Send optional CI failure alert` reads `secrets.CI_FAILURE_WEBHOOK`:
   - When unset or blank, it prints `CI_FAILURE_WEBHOOK is not configured; skipping external alert.` and exits `0` (only GitHub's built-in notification fires, which depends on each maintainer's GitHub settings).
@@ -104,7 +105,7 @@ Every gap below was verified directly against live source files (**Observed** un
 | `MON-03` | Uncaught `OSError`/`FileNotFoundError` on workflow reads, `--sarif`/`--generate-rim` writes, RIM file reads, missing `git` binary, or installer writes exit `1` with raw traceback instead of structured exit `2` | `prescan_guard.py:251, 274, 719, 916-917, 962, 1161-1166`; `install_prescan_guard.py:103-149` (reproduced locally) | `P2 HIGH` | Open |
 | `MON-04` | `action.yml` masks exit `2` / crash as `JSONDecodeError` (exit `1`), leaks `$tmp_json`, and leaves `outputs.status` and `outputs.finding-count` empty | `action.yml:96-110`; [ADR-003](adrs/ADR-003-composite-github-action-and-sarif-contract.md) revisit trigger | `P1 HIGH` | Open |
 | `MON-05` | CLI JSON report omits runtime health fields (`durationMs`, `filesScanned`, `skippedFiles`, `parseErrors`) and emits no JSON error object when `--json` fails with exit `2` | `prescan_guard.py:1070-1081, 1093-1184` | `P3 MEDIUM` | Open |
-| `MON-06` | CI failure webhook posts only repo + run URL (no commit SHA, ref, or failing step), has no explicit URL-redacted exception handler, and remote secret provisioning is **Unverified** | `.github/workflows/ci.yml:40-74` | `P2 MEDIUM` | Open |
+| `MON-06` | CI failure webhook posts only repo + run URL (no commit SHA, ref, or failing step), has no explicit URL-redacted exception handler, and remote secret provisioning is **Unverified** | `.github/workflows/ci.yml:43-77` | `P2 MEDIUM` | Open |
 | `MON-07` | No opt-in CI-runner error tracking (GlitchTip/Sentry) or OpenTelemetry (`OTLP/HTTP`) hook for CI failures and scan metrics | `.github/workflows/ci.yml` (no Sentry/GlitchTip/OTel hook) | `P2 MEDIUM` | Open |
 | `MON-08` | Pinned-SHA and local-hook consumers receive no automated release/fix signal. (The former opaque exit `127` when the installer's Python is removed is fixed: the hook falls back to `python3`/`python` 3.11+ with a stderr warning, or blocks with exit `2` and a clear message.) | `install_prescan_guard.py:120-135`; [ROLLBACK.md](ROLLBACK.md) lines 15–18 | `P3 MEDIUM` | Interpreter part fixed; release signal open |
 
@@ -204,7 +205,7 @@ PY
 | Claim | Status | Basis |
 | --- | --- | --- |
 | Zero runtime dependencies (`dependencies = []`) and zero scanner network calls | **Observed** | [pyproject.toml](../pyproject.toml), [prescan_guard.py](../prescan_guard.py), `test_repo_packaging_action_and_self_scan_are_valid` |
-| `.github/workflows/ci.yml` step names, `permissions: contents: read`, no `schedule:`, and optional `CI_FAILURE_WEBHOOK` step | **Observed** | [.github/workflows/ci.yml](../.github/workflows/ci.yml) lines 1–74 |
+| `.github/workflows/ci.yml` step names, `permissions: contents: read`, no `schedule:`, and optional `CI_FAILURE_WEBHOOK` step | **Observed** | [.github/workflows/ci.yml](../.github/workflows/ci.yml) lines 1–77 |
 | `MON-01`..`MON-05` runtime error behaviors (malformed `package.json`, broken symlinks, missing `git`, `--sarif` write error, empty stdout on exit `2`) | **Observed** | Direct source inspection and local subprocess reproduction |
 | Hook keeps scanning after the installer's Python is removed (fallback + warning), and blocks with exit `2` and a clear message when no Python 3.11+ exists | **Observed** | `test_hook_falls_back_when_installed_python_is_removed`, `test_hook_blocks_push_with_clear_message_when_no_python_311_exists`, `test_hook_uses_installed_python_without_warning_when_present` in [tests/test_prescan_guard.py](../tests/test_prescan_guard.py) (macOS `/bin/sh`; Windows Git-for-Windows `sh` **Unverified**) |
 | [ROLLBACK.md](ROLLBACK.md) revert, pull-request merge, CI-on-`main` check and user-notice blocks run as written: the bad commit is reverted without touching `main`, a red check stops the merge, the notice waits for green CI and names both full SHAs, and the first-commit and merge-commit (`-m 1`) cases behave as described | **Observed** | [tests/test_rollback_runbook.py](../tests/test_rollback_runbook.py) (local bare repository as the remote, fake `gh` on `PATH`). Real GitHub pull-request merge, `gh pr checks` timing and issue creation are **Unverified** |

@@ -29,6 +29,9 @@ jobs:
       - name: Bytecode compile check
         run: python3 -B -m py_compile prescan_guard.py install_prescan_guard.py secrets_ip_guard.py rate_limit_guard.py tests/test_prescan_guard.py tests/test_secrets_ip_guard.py tests/test_rate_limit_guard.py
 
+      - name: Run module-to-test & packaging parity gate
+        run: python3 -B scripts/module_test_parity.py --repo .
+
       - name: Run full unit & git integration test suite
         run: python3 -B -m unittest discover -s tests -v
 

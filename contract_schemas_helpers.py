@@ -6,7 +6,7 @@ import pathlib
 import re
 from typing import Any
 
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
 def is_strict_int(value: Any) -> bool:

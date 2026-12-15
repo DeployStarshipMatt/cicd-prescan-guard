@@ -281,6 +281,97 @@ class TestWorkflowRuleChecksCharacterization(unittest.TestCase):
             rule_ids = {f["ruleId"] for f in report["findings"]}
             self.assertEqual(rule_ids, {"NSA-GHA-01", "NSA-GHA-02"})
 
+    def test_cli_workflow_json_and_sarif_surfaces_cover_all_four_gha_rules_and_clean_pass(self) -> None:
+        sha40 = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bad_repo = tmp_path / "bad_repo"
+            bad_wf = bad_repo / ".github" / "workflows"
+            bad_wf.mkdir(parents=True)
+            (bad_wf / "risk.yml").write_text(
+                "name: risk\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "permissions: write-all\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                "          ref: ${{ github.event.pull_request.head.sha }}\n"
+                "      - run: echo ${{ github.event.issue.title }}\n",
+                encoding="utf-8",
+            )
+            bad_sarif = tmp_path / "bad.sarif"
+            bad_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "prescan_guard.py"),
+                    "--repo",
+                    str(bad_repo),
+                    "--mode",
+                    "full",
+                    "--strict",
+                    "--json",
+                    "--sarif",
+                    str(bad_sarif),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_proc.returncode, 1, bad_proc.stderr)
+            bad_report = json.loads(bad_proc.stdout)
+            self.assertEqual(bad_report["status"], "FAIL")
+            expected_rules = {"NSA-GHA-01", "NSA-GHA-02", "NSA-GHA-03", "NSA-GHA-04"}
+            self.assertEqual({f["ruleId"] for f in bad_report["findings"]}, expected_rules)
+            sarif_doc = json.loads(bad_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(sarif_doc["version"], "2.1.0")
+            self.assertEqual({r["ruleId"] for r in sarif_doc["runs"][0]["results"]}, expected_rules)
+
+            clean_repo = tmp_path / "clean_repo"
+            clean_wf = clean_repo / ".github" / "workflows"
+            clean_wf.mkdir(parents=True)
+            (clean_wf / "ci.yml").write_text(
+                "name: ci\n"
+                "on: push\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                f"      - uses: actions/checkout@{sha40}\n"
+                "      - run: echo safe\n",
+                encoding="utf-8",
+            )
+            clean_sarif = tmp_path / "clean.sarif"
+            clean_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "prescan_guard.py"),
+                    "--repo",
+                    str(clean_repo),
+                    "--mode",
+                    "full",
+                    "--strict",
+                    "--json",
+                    "--sarif",
+                    str(clean_sarif),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(clean_proc.returncode, 0, clean_proc.stderr)
+            clean_report = json.loads(clean_proc.stdout)
+            self.assertEqual(clean_report["status"], "PASS")
+            self.assertEqual(clean_report["findings"], [])
+            clean_sarif_doc = json.loads(clean_sarif.read_text(encoding="utf-8"))
+            self.assertEqual(clean_sarif_doc["version"], "2.1.0")
+            self.assertEqual(clean_sarif_doc["runs"][0]["results"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

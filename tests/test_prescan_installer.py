@@ -18,10 +18,20 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from prescan_guard_test_helpers import (  # noqa: E402
+    ROOT,
     _init_git_repo,
     _write,
 )
 import install_prescan_guard  # noqa: E402
+
+
+def _run_installer_cli(*argv: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(ROOT / "install_prescan_guard.py"), *argv],
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+    )
 
 
 class TestPrescanInstaller(unittest.TestCase):
@@ -293,6 +303,129 @@ class TestPrescanInstaller(unittest.TestCase):
             self.assertIn("PASS", proc.stdout)
             self.assertNotIn("path-python-ran", proc.stderr)
             self.assertNotIn("warning:", proc.stderr)
+
+    def _assert_cli_error(self, proc: subprocess.CompletedProcess[str], stderr_prefix: str) -> None:
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith(stderr_prefix), proc.stderr)
+
+    def test_cli_subprocess_default_cwd_with_workflow_and_hook_output_surface(self) -> None:
+        """Pin install_prescan_guard.py subprocess CLI stdout/stderr, default '.', and installed hook enforcement."""
+        help_proc = _run_installer_cli("--help")
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertEqual(help_proc.stderr, "")
+        self.assertIn("--with-workflow", help_proc.stdout)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "target repo"
+            repo.mkdir()
+            _init_git_repo(repo)
+            old_hook = _write(repo, ".git/hooks/pre-push", '#!/bin/sh\necho "legacy-ok:$*"\n')
+            old_hook.chmod(old_hook.stat().st_mode | stat.S_IXUSR)
+            _write(repo, "app.py", "print('clean')\n")
+
+            inst = _run_installer_cli("--with-workflow", cwd=repo)
+            expected_hook = repo.resolve() / ".git" / "hooks" / "pre-push"
+            self.assertEqual(inst.returncode, 0, inst.stderr)
+            self.assertEqual(inst.stderr, "")
+            self.assertEqual(inst.stdout, f"Installed cicd-prescan-guard pre-push hook -> {expected_hook}\n")
+            workflow = repo / ".github" / "workflows" / "nsa-prescan.yml"
+            self.assertEqual(workflow.read_text(encoding="utf-8"), install_prescan_guard.EXAMPLE_WORKFLOW)
+
+            if os.name != "nt":
+                push_in = "refs/heads/main 1111 refs/heads/main 0000\n"
+                hook_cmd = [str(expected_hook), "origin", "https://example.invalid/repo.git"]
+                ok = subprocess.run(hook_cmd, cwd=str(repo), input=push_in, text=True, capture_output=True)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertEqual(ok.stderr, "")
+                self.assertIn("PASS", ok.stdout)
+                self.assertIn("legacy-ok:origin https://example.invalid/repo.git", ok.stdout)
+
+                _write(
+                    repo,
+                    ".github/workflows/bad.yml",
+                    "name: bad\non: push\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n",
+                )
+                bad = subprocess.run(hook_cmd, cwd=str(repo), input=push_in, text=True, capture_output=True)
+                self.assertEqual(bad.returncode, 1, bad.stderr)
+                self.assertIn("FAIL", bad.stdout)
+                self.assertIn("NSA-GHA-01", bad.stdout)
+                self.assertIn("NSA-GHA-02", bad.stdout)
+                self.assertNotIn("legacy-ok:", bad.stdout)
+
+    def test_cli_subprocess_refuses_bad_paths_backups_and_unknown_flags(self) -> None:
+        """Pin fail-closed exit-2 subprocess stderr diagnostics for invalid paths, backups, and CLI flags."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._assert_cli_error(
+                _run_installer_cli(str(root / "absent")),
+                "install-prescan-guard refused: Target repository directory does not exist:",
+            )
+            plain_file = _write(root, "plain.txt", "not-a-dir\n")
+            self._assert_cli_error(
+                _run_installer_cli(str(plain_file)),
+                "install-prescan-guard refused: Target repository directory does not exist:",
+            )
+            non_git = root / "non-git"
+            non_git.mkdir()
+            self._assert_cli_error(
+                _run_installer_cli(str(non_git)),
+                "install-prescan-guard failed: invalid Git repository (",
+            )
+
+            dup_repo = root / "dup-backup"
+            dup_repo.mkdir()
+            _init_git_repo(dup_repo)
+            backup = _write(dup_repo, ".git/hooks/pre-push.before-prescan-guard", "keep-backup\n")
+            self._assert_cli_error(
+                _run_installer_cli(str(dup_repo)),
+                "install-prescan-guard refused: Backup already exists; inspect before overwriting",
+            )
+            self.assertEqual(backup.read_text(encoding="utf-8"), "keep-backup\n")
+            self.assertFalse((dup_repo / ".git" / "hooks" / "pre-push").exists())
+
+            no_bak_repo = root / "marked-no-backup"
+            no_bak_repo.mkdir()
+            _init_git_repo(no_bak_repo)
+            _write(no_bak_repo, ".git/hooks/pre-push", f"#!/bin/sh\n{install_prescan_guard.MARK}\n")
+            self._assert_cli_error(
+                _run_installer_cli(str(no_bak_repo)),
+                "install-prescan-guard refused: Existing installation has no backup file",
+            )
+
+            bad_flag = _run_installer_cli("--unknown-flag")
+            self.assertEqual(bad_flag.returncode, 2)
+            self.assertEqual(bad_flag.stdout, "")
+            self.assertIn("unrecognized arguments: --unknown-flag", bad_flag.stderr)
+
+    def test_cli_subprocess_refuses_companion_module_directory_and_symlink_targets(self) -> None:
+        """Pin fail-closed exit-2 guards before hook mutation when companion targets are directories or symlinks."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dir_repo = root / "dir-companion"
+            dir_repo.mkdir()
+            _init_git_repo(dir_repo)
+            (dir_repo / ".git" / "prescan_workflow_scanner.py").mkdir(parents=True)
+            self._assert_cli_error(
+                _run_installer_cli(str(dir_repo)),
+                "install-prescan-guard refused: Refusing to overwrite directory at workflow scanner module copy:",
+            )
+            self.assertFalse((dir_repo / ".git" / "hooks" / "pre-push").exists())
+            self.assertFalse((dir_repo / ".git" / "hooks" / "pre-push.before-prescan-guard").exists())
+
+            if os.name != "nt":
+                sym_repo = root / "sym-companion"
+                sym_repo.mkdir()
+                _init_git_repo(sym_repo)
+                sentinel = _write(root, "sentinel.py", "keep = True\n")
+                (sym_repo / ".git" / "secrets_ip_guard.py").symlink_to(sentinel)
+                self._assert_cli_error(
+                    _run_installer_cli(str(sym_repo)),
+                    "install-prescan-guard refused: Refusing to overwrite symlinked denylist module copy:",
+                )
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep = True\n")
+                self.assertFalse((sym_repo / ".git" / "hooks" / "pre-push").exists())
+                self.assertFalse((sym_repo / ".git" / "hooks" / "pre-push.before-prescan-guard").exists())
 
 
 if __name__ == "__main__":

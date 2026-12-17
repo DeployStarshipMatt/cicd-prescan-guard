@@ -19,6 +19,7 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from prescan_guard_test_helpers import (  # noqa: E402
+    ROOT,
     _init_git_repo,
     _run_composite_action,
     _write,
@@ -43,6 +44,14 @@ def _run_cli(*argv: str) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = prescan_guard.main(list(argv))
     return rc, out.getvalue(), err.getvalue()
+
+
+def _run_cli_subprocess(*argv: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", str(ROOT / "prescan_guard.py"), *argv],
+        capture_output=True,
+        text=True,
+    )
 
 
 class TestPrescanRimManifest(unittest.TestCase):
@@ -302,6 +311,131 @@ class TestPrescanRimManifest(unittest.TestCase):
                     self.assertEqual(json.loads(act.stdout)[key], 1)
                 else:
                     self.assertIn("NSA-RIM-01", [f["ruleId"] for f in json.loads(act.stdout)[key]])
+
+    def _assert_rim_sarif_parity(self, report: dict, sarif_doc: dict) -> None:
+        self.assertEqual(prescan_guard.validate_report_contract(report), [])
+        self.assertEqual(prescan_guard.validate_sarif_contract(sarif_doc), [])
+        self.assertEqual(sarif_doc["version"], "2.1.0")
+        run = sarif_doc["runs"][0]
+        self.assertIn("NSA-RIM-01", [rule["id"] for rule in run["tool"]["driver"]["rules"]])
+        results = run["results"]
+        self.assertEqual(len(results), report["findingCount"])
+        for res in results:
+            self.assertEqual((res["ruleId"], res["level"]), ("NSA-RIM-01", "error"))
+            phys = res["locations"][0]["physicalLocation"]
+            self.assertEqual(phys["artifactLocation"]["uriBaseId"], "%SRCROOT%")
+            self.assertEqual(phys["region"]["startLine"], 1)
+        sarif_triples = {
+            (
+                r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                r["ruleId"],
+                r["message"]["text"],
+            )
+            for r in results
+        }
+        report_triples = {(f["file"], f["ruleId"], f["message"]) for f in report["findings"]}
+        self.assertEqual(sarif_triples, report_triples)
+
+    def test_cli_rim_json_and_sarif_surface_pass_tamper_delete_and_unlisted(self) -> None:
+        """Pin the subprocess CLI JSON and SARIF v2.1.0 surface for clean and tampered RIM scans."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            wf = _write_safe_workflow(repo)
+            action_file = _write(repo, "action.yml", _COMPOSITE_ACTION)
+
+            gen = _run_cli_subprocess("--repo", str(repo), "--generate-rim", ".rim-manifest.json", "--json")
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            manifest = json.loads(gen.stdout)
+            self.assertEqual((manifest["schemaVersion"], manifest["algorithm"]), ("1.0", "sha256"))
+            self.assertEqual(set(manifest["files"]), {".github/workflows/ci.yml", "action.yml"})
+
+            clean_sarif = tmp / "clean.sarif"
+            clean = _run_cli_subprocess(
+                "--repo", str(repo), "--mode", "full", "--strict", "--json", "--sarif", str(clean_sarif)
+            )
+            self.assertEqual(clean.returncode, 0, clean.stderr)
+            clean_report = json.loads(clean.stdout)
+            self.assertEqual((clean_report["status"], clean_report["rimCheckedCount"]), ("PASS", 2))
+            self.assertEqual(clean_report["findings"], [])
+            self._assert_rim_sarif_parity(clean_report, json.loads(clean_sarif.read_text(encoding="utf-8")))
+
+            wf.write_text(wf.read_text(encoding="utf-8") + "# tampered\n", encoding="utf-8")
+            action_file.unlink()
+            _write_safe_workflow(repo, ".github/workflows/unlisted.yml", step="unlisted")
+
+            fail_sarif = tmp / "fail.sarif"
+            fail = _run_cli_subprocess(
+                "--repo", str(repo), "--mode", "full", "--strict", "--json", "--sarif", str(fail_sarif)
+            )
+            self.assertEqual(fail.returncode, 1, fail.stderr)
+            report = json.loads(fail.stdout)
+            self.assertEqual((report["status"], report["rimCheckedCount"], report["findingCount"]), ("FAIL", 1, 3))
+            self.assertEqual(report["severityCounts"]["critical"], 3)
+            self._assert_rim_sarif_parity(report, json.loads(fail_sarif.read_text(encoding="utf-8")))
+            by_file = {f["file"]: f["message"] for f in report["findings"]}
+            self.assertIn("SHA-256 mismatch", by_file[".github/workflows/ci.yml"])
+            self.assertEqual(by_file["action.yml"], "Protected file recorded in RIM is missing.")
+            self.assertEqual(by_file[".github/workflows/unlisted.yml"], "Protected file is missing from RIM manifest.")
+
+            advisory_sarif = tmp / "advisory.sarif"
+            advisory = _run_cli_subprocess(
+                "--repo", str(repo), "--mode", "full", "--json", "--sarif", str(advisory_sarif)
+            )
+            self.assertEqual(advisory.returncode, 0, advisory.stderr)
+            advisory_report = json.loads(advisory.stdout)
+            self.assertEqual((advisory_report["status"], advisory_report["findingCount"]), ("FAIL", 3))
+            self._assert_rim_sarif_parity(advisory_report, json.loads(advisory_sarif.read_text(encoding="utf-8")))
+
+    def test_cli_rim_json_and_sarif_negative_paths_and_opt_out(self) -> None:
+        """Pin fail-closed corrupt manifest SARIF output, --no-verify-rim opt-out, and exit-2 CLI boundaries."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            wf = _write_safe_workflow(repo)
+            self.assertEqual(
+                _run_cli_subprocess("--repo", str(repo), "--generate-rim", ".rim-manifest.json").returncode, 0
+            )
+            wf.write_text(wf.read_text(encoding="utf-8") + "# tampered\n", encoding="utf-8")
+            _write(repo, "corrupt.json", "{not valid json")
+
+            corrupt_sarif = tmp / "corrupt.sarif"
+            corrupt = _run_cli_subprocess(
+                "--repo", str(repo), "--mode", "full", "--verify-rim", "corrupt.json",
+                "--strict", "--json", "--sarif", str(corrupt_sarif),
+            )
+            self.assertEqual(corrupt.returncode, 1, corrupt.stderr)
+            corrupt_report = json.loads(corrupt.stdout)
+            self.assertEqual((corrupt_report["status"], corrupt_report["rimCheckedCount"]), ("FAIL", 0))
+            self.assertEqual(
+                [(f["file"], f["ruleId"], f["message"]) for f in corrupt_report["findings"]],
+                [("corrupt.json", "NSA-RIM-01", "RIM manifest is invalid JSON.")],
+            )
+            self._assert_rim_sarif_parity(corrupt_report, json.loads(corrupt_sarif.read_text(encoding="utf-8")))
+
+            skip_sarif = tmp / "skip.sarif"
+            skipped = _run_cli_subprocess(
+                "--repo", str(repo), "--mode", "full", "--no-verify-rim",
+                "--strict", "--json", "--sarif", str(skip_sarif),
+            )
+            self.assertEqual(skipped.returncode, 0, skipped.stderr)
+            skip_report = json.loads(skipped.stdout)
+            self.assertEqual((skip_report["status"], skip_report["findingCount"]), ("PASS", 0))
+            self.assertIsNone(skip_report["rimCheckedCount"])
+            self._assert_rim_sarif_parity(skip_report, json.loads(skip_sarif.read_text(encoding="utf-8")))
+
+            empty_repo = tmp / "empty"
+            _write(empty_repo, "README.md", "# no targets\n")
+            no_targets = _run_cli_subprocess("--repo", str(empty_repo), "--generate-rim", ".rim-manifest.json")
+            self.assertEqual(no_targets.returncode, 2)
+            self.assertIn("No protected RIM target files found", no_targets.stderr)
+            self.assertFalse((empty_repo / ".rim-manifest.json").exists())
+
+            conflict = _run_cli_subprocess(
+                "--repo", str(repo), "--verify-rim", ".rim-manifest.json", "--no-verify-rim"
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("not allowed with", conflict.stderr)
 
 
 if __name__ == "__main__":

@@ -347,28 +347,37 @@ class TestPrescanActionIsolation(unittest.TestCase):
             self._assert_strict_input_rejected(proc_no_out)
             self.assertEqual(outputs_no_out, {})
 
+    @staticmethod
+    def _write_pinned_ci_workflow(repo: Path, run_cmd: str) -> Path:
+        return _write(
+            repo,
+            ".github/workflows/ci.yml",
+            (
+                "name: CI\n"
+                "on: [push]\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                f"      - run: {run_cmd}\n"
+            ),
+        )
+
+    def _assert_sarif_results(self, sarif_path: Path, expected_rules: list[str]) -> None:
+        doc = json.loads(sarif_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["version"], "2.1.0")
+        self.assertEqual([r["ruleId"] for r in doc["runs"][0]["results"]], expected_rules)
+
     def test_action_sarif_and_verify_rim_inputs_emit_expected_outputs_and_reports(self) -> None:
         if shutil.which("bash") is None or shutil.which("python3") is None:
             self.skipTest("bash and python3 are required to execute action.yml")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "rim-repo"
-            _write(
-                repo,
-                ".github/workflows/ci.yml",
-                (
-                    "name: CI\n"
-                    "on: [push]\n"
-                    "permissions:\n"
-                    "  contents: read\n"
-                    "jobs:\n"
-                    "  build:\n"
-                    "    runs-on: ubuntu-latest\n"
-                    "    steps:\n"
-                    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
-                    "      - run: echo ok\n"
-                ),
-            )
+            self._write_pinned_ci_workflow(repo, "echo ok")
             rim_path = repo / "baseline.rim.json"
             prescan_guard.generate_rim(repo, rim_path)
             sarif_pass = root / "pass.sarif"
@@ -377,51 +386,23 @@ class TestPrescanActionIsolation(unittest.TestCase):
                 repo,
                 mode="full",
                 strict="true",
-                extra_env={
-                    "INPUT_SARIF_FILE": str(sarif_pass),
-                    "INPUT_VERIFY_RIM": str(rim_path),
-                },
+                extra_env={"INPUT_SARIF_FILE": str(sarif_pass), "INPUT_VERIFY_RIM": str(rim_path)},
             )
             self.assertEqual(proc_pass.returncode, 0, proc_pass.stdout + proc_pass.stderr)
             self.assertEqual(out_pass, {"status": "PASS", "finding_count": "0"})
-            sarif_pass_doc = json.loads(sarif_pass.read_text(encoding="utf-8"))
-            self.assertEqual(sarif_pass_doc["version"], "2.1.0")
-            self.assertEqual(sarif_pass_doc["runs"][0]["results"], [])
+            self._assert_sarif_results(sarif_pass, [])
 
-            _write(
-                repo,
-                ".github/workflows/ci.yml",
-                (
-                    "name: CI\n"
-                    "on: [push]\n"
-                    "permissions:\n"
-                    "  contents: read\n"
-                    "jobs:\n"
-                    "  build:\n"
-                    "    runs-on: ubuntu-latest\n"
-                    "    steps:\n"
-                    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
-                    "      - run: echo tampered\n"
-                ),
-            )
+            self._write_pinned_ci_workflow(repo, "echo tampered")
             sarif_fail = root / "fail.sarif"
             proc_fail, out_fail = _run_composite_action(
                 repo,
                 mode="full",
                 strict="true",
-                extra_env={
-                    "INPUT_SARIF_FILE": str(sarif_fail),
-                    "INPUT_VERIFY_RIM": str(rim_path),
-                },
+                extra_env={"INPUT_SARIF_FILE": str(sarif_fail), "INPUT_VERIFY_RIM": str(rim_path)},
             )
             self.assertEqual(proc_fail.returncode, 1, proc_fail.stdout + proc_fail.stderr)
             self.assertEqual(out_fail, {"status": "FAIL", "finding_count": "1"})
-            sarif_fail_doc = json.loads(sarif_fail.read_text(encoding="utf-8"))
-            self.assertEqual(sarif_fail_doc["version"], "2.1.0")
-            self.assertEqual(
-                [r["ruleId"] for r in sarif_fail_doc["runs"][0]["results"]],
-                ["NSA-RIM-01"],
-            )
+            self._assert_sarif_results(sarif_fail, ["NSA-RIM-01"])
 
     def test_action_git_diff_input_scopes_scan_to_changed_files(self) -> None:
         if shutil.which("bash") is None or shutil.which("python3") is None or shutil.which("git") is None:
@@ -455,6 +436,29 @@ class TestPrescanActionIsolation(unittest.TestCase):
             payload = json.loads(proc_fail.stdout)
             self.assertEqual([f["file"] for f in payload["findings"]], ["src/added.py"])
 
+    def _assert_action_operational_error(
+        self,
+        repo: Path,
+        tmp_dir: Path,
+        *,
+        mode: str,
+        extra_env: dict[str, str],
+        expected_stderr_fragment: str | None = None,
+    ) -> None:
+        proc, outputs = _run_composite_action(
+            repo,
+            mode=mode,
+            strict="true",
+            extra_env={**extra_env, "TMPDIR": str(tmp_dir)},
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn("JSONDecodeError", proc.stderr)
+        if expected_stderr_fragment is not None:
+            self.assertIn(expected_stderr_fragment, proc.stderr)
+        self.assertEqual(outputs, {"status": "FAIL"})
+        self.assertEqual(list(tmp_dir.iterdir()), [], "Temporary JSON output file must be cleaned up on exit 2")
+
     def test_action_operational_errors_preserve_exit_2_emit_fail_and_clean_tmpfile(self) -> None:
         if shutil.which("bash") is None or shutil.which("python3") is None:
             self.skipTest("bash and python3 are required to execute action.yml")
@@ -465,38 +469,22 @@ class TestPrescanActionIsolation(unittest.TestCase):
             tmp_dir.mkdir()
             _write(repo, "src/app.py", "print('clean')\n")
 
-            proc_missing, out_missing = _run_composite_action(
+            self._assert_action_operational_error(
                 repo,
+                tmp_dir,
                 mode="full",
-                strict="true",
-                extra_env={
-                    "INPUT_REPO_PATH": str(root / "does-not-exist"),
-                    "TMPDIR": str(tmp_dir),
-                },
+                extra_env={"INPUT_REPO_PATH": str(root / "does-not-exist")},
+                expected_stderr_fragment="error:",
             )
-            self.assertEqual(proc_missing.returncode, 2, proc_missing.stdout + proc_missing.stderr)
-            self.assertEqual(proc_missing.stdout, "")
-            self.assertNotIn("JSONDecodeError", proc_missing.stderr)
-            self.assertIn("error:", proc_missing.stderr)
-            self.assertEqual(out_missing, {"status": "FAIL"})
-            self.assertEqual(list(tmp_dir.iterdir()), [], "Temporary JSON output file must be cleaned up on exit 2")
 
             injected_target = root / "must-not-exist.txt"
-            proc_diff, out_diff = _run_composite_action(
+            self._assert_action_operational_error(
                 repo,
+                tmp_dir,
                 mode="pr",
-                strict="true",
-                extra_env={
-                    "INPUT_GIT_DIFF": f"--output={injected_target}",
-                    "TMPDIR": str(tmp_dir),
-                },
+                extra_env={"INPUT_GIT_DIFF": f"--output={injected_target}"},
             )
-            self.assertEqual(proc_diff.returncode, 2, proc_diff.stdout + proc_diff.stderr)
-            self.assertEqual(proc_diff.stdout, "")
-            self.assertNotIn("JSONDecodeError", proc_diff.stderr)
-            self.assertEqual(out_diff, {"status": "FAIL"})
             self.assertFalse(injected_target.exists())
-            self.assertEqual(list(tmp_dir.iterdir()), [])
 
             proc_no_gh_clean, out_no_gh_clean = _run_composite_action(
                 repo,

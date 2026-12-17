@@ -11,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -31,6 +30,20 @@ def _direct_top_level_imports(py_path: Path) -> set[str]:
         elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
             names.add(node.module.split(".")[0])
     return names
+
+
+def _copy_sibling_modules(tool_dir: Path, *, exclude: set[str] = frozenset()) -> None:
+    for src in ROOT.glob("*.py"):
+        if src.name not in exclude:
+            shutil.copy2(src, tool_dir / src.name)
+
+
+def _run_isolated_prescan(tool_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(tool_dir / "prescan_guard.py"), *args],
+        capture_output=True,
+        text=True,
+    )
 
 
 class TestPrescanGuardAdapterBoundary(unittest.TestCase):
@@ -93,6 +106,11 @@ class TestLoadSiblingModuleNegativePaths(unittest.TestCase):
                 self.assertNotIn(broken_name, sys.modules)
             finally:
                 sys.modules.pop(broken_name, None)
+
+    def test_optional_sibling_loader_rejects_invalid_and_missing_names(self) -> None:
+        for bad_name in ("", "../escape", "foo.bar", "123invalid", None, 42, "_missing_companion_xyz"):
+            with self.subTest(bad_name=bad_name):
+                self.assertIsNone(prescan_guard._load_optional_sibling_module(bad_name))  # type: ignore[arg-type]
 
 
 class TestAdapterOperations(unittest.TestCase):
@@ -233,6 +251,65 @@ class TestAdapterOperations(unittest.TestCase):
             tool_dir.mkdir()
             shutil.copy2(ROOT / "prescan_guard.py", tool_dir / "prescan_guard.py")
             os.symlink(ROOT / "prescan_guard_adapter.py", tool_dir / "prescan_guard_adapter.py")
+
+            repo = tmp_path / "repo"
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text("name: ci\non: push\n", encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", str(tool_dir / "prescan_guard.py"), "--repo", str(repo), "--mode", "full"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("prescan_workflow_scanner", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_isolated_missing_or_symlinked_adapter_with_all_companions_degrades_cleanly(self) -> None:
+        wf_body = (
+            "name: ci\non: push\npermissions:\n  contents: read\njobs:\n  t:\n"
+            "    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n"
+        )
+        for adapter_mode in ("missing", "symlink"):
+            with self.subTest(adapter_mode=adapter_mode), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                tool_dir = tmp_path / "tool"
+                tool_dir.mkdir()
+                _copy_sibling_modules(tool_dir, exclude={"prescan_guard_adapter.py"})
+                if adapter_mode == "symlink":
+                    os.symlink(ROOT / "prescan_guard_adapter.py", tool_dir / "prescan_guard_adapter.py")
+
+                clean_repo = tmp_path / "clean_repo"
+                clean_repo.mkdir()
+                (clean_repo / "app.py").write_text("value = 1\n", encoding="utf-8")
+                clean_proc = _run_isolated_prescan(tool_dir, "--repo", str(clean_repo), "--mode", "full", "--strict", "--json")
+                self.assertEqual(clean_proc.returncode, 0, clean_proc.stderr)
+                self.assertNotIn("Traceback", clean_proc.stderr)
+                self.assertEqual(json.loads(clean_proc.stdout)["status"], "PASS")
+
+                wf_repo = tmp_path / "wf_repo"
+                wf_dir = wf_repo / ".github" / "workflows"
+                wf_dir.mkdir(parents=True)
+                (wf_dir / "ci.yml").write_text(wf_body, encoding="utf-8")
+                wf_proc = _run_isolated_prescan(tool_dir, "--repo", str(wf_repo), "--mode", "full", "--strict", "--json")
+                self.assertEqual(wf_proc.returncode, 1, wf_proc.stderr)
+                self.assertNotIn("Traceback", wf_proc.stderr)
+                self.assertIn("NSA-GHA-01", {f["ruleId"] for f in json.loads(wf_proc.stdout)["findings"]})
+
+                denylist = clean_repo / ".prescan-denylist.json"
+                denylist.write_text(json.dumps({"blockedFilenames": ["secret.key"]}), encoding="utf-8")
+                deny_proc = _run_isolated_prescan(tool_dir, "--repo", str(clean_repo), "--mode", "full", "--denylist", str(denylist))
+                self.assertEqual(deny_proc.returncode, 2, deny_proc.stderr)
+                self.assertIn("secrets_ip_guard", deny_proc.stderr)
+                self.assertNotIn("Traceback", deny_proc.stderr)
+
+    def test_isolated_missing_adapter_and_workflow_scanner_with_other_companions_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tool_dir = tmp_path / "tool"
+            tool_dir.mkdir()
+            _copy_sibling_modules(tool_dir, exclude={"prescan_guard_adapter.py", "prescan_workflow_scanner.py"})
 
             repo = tmp_path / "repo"
             wf_dir = repo / ".github" / "workflows"

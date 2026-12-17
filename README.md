@@ -111,6 +111,26 @@ python3 prescan_guard.py --repo . --mode full --rate-limit-config .prescan-quota
 
 ---
 
+## Companion Adapter Seam (`prescan_guard_adapter.py`)
+
+[`prescan_guard_adapter.py`](prescan_guard_adapter.py) provides the single typed boundary through which [`prescan_guard.py`](prescan_guard.py) loads and invokes companion guard modules (`prescan_workflow_scanner`, `secrets_ip_guard`, `rate_limit_guard`, `auth_rbac_guard`, `audit_trail`, `backup_recovery`, and `contract_schemas`) without direct cross-domain imports.
+
+- **Inputs & Outputs:**
+  - `get_companion_registry() -> CompanionRegistry` exposes the frozen snapshot of bound companion modules and `available_names() -> tuple[str, ...]`.
+  - `scan_workflow_text(rel_path, content, ...) -> list[dict]` delegates GitHub Actions workflow scanning (`NSA-GHA-01`..`04`).
+  - `validate_report_payload(report, ...)` and `validate_sarif_payload(payload, ...) -> list[str] | None` delegate JSON/SARIF v2.1.0 schema checks (`None` when `contract_schemas` is absent).
+  - `default_rbac_policy_filename(...) -> str`, `enforce_rbac_action(policy_path, *, actor, action, resource, ...) -> str | None`, and `append_audit_event(log_path, *, actor, action, resource, outcome, details=..., ...) -> str | None` enforce RBAC policies and hash-chained audit logging.
+  - `load_denylist_config(denylist_path, ...)`, `load_quota_tracker(quota_config_path, ...) -> tuple[ScanQuotaTracker, QuotaConfig]`, and `check_invocation_rate_limit(scope_key, rate_limiter, ...) -> tuple[RateLimitDecision, QuotaMatch | None]` handle `NSA-SEC-02` denylists and `NSA-RATE-01` scan quotas / rate limits.
+- **Invariants:**
+  - Pure Python `3.11+` standard library only (`dependencies = []` in [`pyproject.toml`](pyproject.toml)) and strictly offline (zero network calls).
+  - `_load_sibling_module()` validates Python identifiers, rejects symlinks and directories, loads sibling modules without mutating `sys.path` (safe under `python3 -I -S -B`), and pops partial entries from `sys.modules` if module execution fails.
+  - Shipped alongside `prescan_guard.py` in [`pyproject.toml`](pyproject.toml) (`py-modules`) and copied by [`install_prescan_guard.py`](install_prescan_guard.py) into `<git-common-dir>/` (refusing symlink or directory targets with exit `2`).
+- **Failure Modes:**
+  - **Missing or symlinked required companions fail closed (CLI exit `2`):** `scan_workflow_text`, `load_denylist_config`, `load_quota_tracker`, and `check_invocation_rate_limit` raise `ValueError` when the required companion is `None`; `enforce_rbac_action` and `append_audit_event` return a diagnostic error string on missing modules, policy denial, malformed policy JSON, or unsafe/symlinked audit targets.
+  - **Graceful isolated `-I` optional fallback:** Optional companions (`secrets_ip_guard`, `rate_limit_guard`, `auth_rbac_guard`, `audit_trail`, `backup_recovery`, `contract_schemas`) degrade to `None` on `ImportError` both inside `prescan_guard_adapter.py` and in `prescan_guard.py`'s fallback loader (`_load_optional_sibling_module`) when `prescan_guard_adapter.py` is absent or symlinked alongside sibling companion files under `python3 -I -S -B`.
+
+---
+
 ## Running the Test Suite
 
 ```bash

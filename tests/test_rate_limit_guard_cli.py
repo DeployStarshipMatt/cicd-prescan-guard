@@ -16,7 +16,7 @@ if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
 from prescan_guard_test_helpers import _init_git_repo  # noqa: E402
-from test_rate_limit_guard import write_quota_config  # noqa: E402
+from rate_limit_guard_test_helpers import write_quota_config  # noqa: E402
 import install_prescan_guard  # noqa: E402
 import prescan_guard  # noqa: E402
 import rate_limit_guard  # noqa: E402

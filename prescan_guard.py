@@ -43,10 +43,18 @@ def _load_sibling_module(name: str):
     return mod
 
 
+def _load_optional_sibling_module(name: str):
+    """Load an optional sibling .py file, degrading to None on ImportError (e.g. under python3 -I)."""
+    try:
+        return _load_sibling_module(name)
+    except ImportError:
+        return None
+
+
 try:
     import prescan_guard_adapter
 except ImportError:  # pragma: no cover - isolated -I invocation loads sibling directly
-    prescan_guard_adapter = _load_sibling_module("prescan_guard_adapter")  # type: ignore[assignment]
+    prescan_guard_adapter = _load_optional_sibling_module("prescan_guard_adapter")  # type: ignore[assignment]
 
 if prescan_guard_adapter is not None:
     _companions = prescan_guard_adapter.get_companion_registry()
@@ -59,12 +67,12 @@ if prescan_guard_adapter is not None:
     contract_schemas = _companions.contract_schemas
 else:  # pragma: no cover - partial/standalone copy without companion adapter module
     prescan_workflow_scanner = _load_sibling_module("prescan_workflow_scanner")  # type: ignore[assignment]
-    secrets_ip_guard = _load_sibling_module("secrets_ip_guard")  # type: ignore[assignment]
-    rate_limit_guard = _load_sibling_module("rate_limit_guard")  # type: ignore[assignment]
-    auth_rbac_guard = _load_sibling_module("auth_rbac_guard")  # type: ignore[assignment]
-    audit_trail = _load_sibling_module("audit_trail")  # type: ignore[assignment]
-    backup_recovery = _load_sibling_module("backup_recovery")  # type: ignore[assignment]
-    contract_schemas = _load_sibling_module("contract_schemas")  # type: ignore[assignment]
+    secrets_ip_guard = _load_optional_sibling_module("secrets_ip_guard")  # type: ignore[assignment]
+    rate_limit_guard = _load_optional_sibling_module("rate_limit_guard")  # type: ignore[assignment]
+    auth_rbac_guard = _load_optional_sibling_module("auth_rbac_guard")  # type: ignore[assignment]
+    audit_trail = _load_optional_sibling_module("audit_trail")  # type: ignore[assignment]
+    backup_recovery = _load_optional_sibling_module("backup_recovery")  # type: ignore[assignment]
+    contract_schemas = _load_optional_sibling_module("contract_schemas")  # type: ignore[assignment]
 
 __version__ = "0.1.0"
 

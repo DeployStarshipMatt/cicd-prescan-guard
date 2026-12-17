@@ -160,6 +160,7 @@ def install(repo: str | pathlib.Path, *, with_workflow: bool = False) -> pathlib
 
     hook, backup, scanner = _resolve_install_paths(repo_path)
     companion_modules = (
+        ("prescan_guard_adapter.py", scanner.with_name("prescan_guard_adapter.py"), "companion adapter module copy"),
         ("prescan_workflow_scanner.py", scanner.with_name("prescan_workflow_scanner.py"), "workflow scanner module copy"),
         ("secrets_ip_guard.py", scanner.with_name("secrets_ip_guard.py"), "denylist module copy"),
         ("rate_limit_guard.py", scanner.with_name("rate_limit_guard.py"), "rate-limit module copy"),

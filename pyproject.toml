@@ -32,4 +32,4 @@ cicd-prescan-guard = "prescan_guard:main"
 install-prescan-guard = "install_prescan_guard:main"
 
 [tool.setuptools]
-py-modules = ["prescan_guard", "prescan_workflow_scanner", "install_prescan_guard", "secrets_ip_guard", "secrets_ip_guard_loader", "secrets_ip_guard_models", "rate_limit_guard", "rate_limit_guard_quota", "rate_limit_guard_quota_tracker", "auth_rbac_guard", "auth_rbac_tokens", "audit_trail", "backup_recovery", "contract_schemas", "contract_schemas_helpers"]
+py-modules = ["prescan_guard", "prescan_guard_adapter", "prescan_workflow_scanner", "install_prescan_guard", "secrets_ip_guard", "secrets_ip_guard_loader", "secrets_ip_guard_models", "rate_limit_guard", "rate_limit_guard_quota", "rate_limit_guard_quota_tracker", "auth_rbac_guard", "auth_rbac_tokens", "audit_trail", "backup_recovery", "contract_schemas", "contract_schemas_helpers"]

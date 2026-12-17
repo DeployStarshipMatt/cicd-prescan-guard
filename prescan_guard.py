@@ -44,39 +44,27 @@ def _load_sibling_module(name: str):
 
 
 try:
-    import prescan_workflow_scanner
+    import prescan_guard_adapter
 except ImportError:  # pragma: no cover - isolated -I invocation loads sibling directly
+    prescan_guard_adapter = _load_sibling_module("prescan_guard_adapter")  # type: ignore[assignment]
+
+if prescan_guard_adapter is not None:
+    _companions = prescan_guard_adapter.get_companion_registry()
+    prescan_workflow_scanner = _companions.workflow_scanner
+    secrets_ip_guard = _companions.secrets_ip_guard
+    rate_limit_guard = _companions.rate_limit_guard
+    auth_rbac_guard = _companions.auth_rbac_guard
+    audit_trail = _companions.audit_trail
+    backup_recovery = _companions.backup_recovery
+    contract_schemas = _companions.contract_schemas
+else:  # pragma: no cover - partial/standalone copy without companion adapter module
     prescan_workflow_scanner = _load_sibling_module("prescan_workflow_scanner")  # type: ignore[assignment]
-
-try:
-    import secrets_ip_guard
-except ImportError:  # pragma: no cover - standalone copy without companion module
-    secrets_ip_guard = None  # type: ignore[assignment]
-
-try:
-    import rate_limit_guard
-except ImportError:  # pragma: no cover - standalone copy without companion module
-    rate_limit_guard = None  # type: ignore[assignment]
-
-try:
-    import auth_rbac_guard
-except ImportError:  # pragma: no cover - standalone copy without companion module
-    auth_rbac_guard = None  # type: ignore[assignment]
-
-try:
-    import audit_trail
-except ImportError:  # pragma: no cover - standalone copy without companion module
-    audit_trail = None  # type: ignore[assignment]
-
-try:
-    import backup_recovery
-except ImportError:  # pragma: no cover - standalone copy without companion module
-    backup_recovery = None  # type: ignore[assignment]
-
-try:
-    import contract_schemas
-except ImportError:  # pragma: no cover - standalone copy without companion module
-    contract_schemas = None  # type: ignore[assignment]
+    secrets_ip_guard = _load_sibling_module("secrets_ip_guard")  # type: ignore[assignment]
+    rate_limit_guard = _load_sibling_module("rate_limit_guard")  # type: ignore[assignment]
+    auth_rbac_guard = _load_sibling_module("auth_rbac_guard")  # type: ignore[assignment]
+    audit_trail = _load_sibling_module("audit_trail")  # type: ignore[assignment]
+    backup_recovery = _load_sibling_module("backup_recovery")  # type: ignore[assignment]
+    contract_schemas = _load_sibling_module("contract_schemas")  # type: ignore[assignment]
 
 __version__ = "0.1.0"
 
@@ -512,7 +500,15 @@ def scan_github_workflows(
             continue
         if not _allow_file_under_quota(quota_tracker, yml, rel, findings):
             continue
-        findings.extend(prescan_workflow_scanner.scan_workflow_text(rel, yml.read_text(encoding="utf-8", errors="ignore")))
+        content = yml.read_text(encoding="utf-8", errors="ignore")
+        if prescan_guard_adapter is not None:
+            findings.extend(
+                prescan_guard_adapter.scan_workflow_text(
+                    rel, content, scanner_mod=prescan_workflow_scanner, use_default=False
+                )
+            )
+        else:
+            findings.extend(prescan_workflow_scanner.scan_workflow_text(rel, content))
 
     return findings
 
@@ -941,7 +937,13 @@ def _sarif_result(finding: dict) -> dict:
 
 def validate_report_contract(report: object) -> list[str]:
     """Validate a prescan report against contract_schemas when available, else perform basic shape checks."""
-    if contract_schemas is not None:
+    if prescan_guard_adapter is not None:
+        adapted = prescan_guard_adapter.validate_report_payload(
+            report, schema_mod=contract_schemas, use_default=False
+        )
+        if adapted is not None:
+            return adapted
+    elif contract_schemas is not None:
         return contract_schemas.validate_prescan_report(report)
     if not isinstance(report, dict):
         return ["Report must be a JSON object"]
@@ -963,7 +965,13 @@ def validate_report_contract(report: object) -> list[str]:
 
 def validate_sarif_contract(payload: object) -> list[str]:
     """Validate a SARIF v2.1.0 payload against contract_schemas when available, else perform basic shape checks."""
-    if contract_schemas is not None:
+    if prescan_guard_adapter is not None:
+        adapted = prescan_guard_adapter.validate_sarif_payload(
+            payload, schema_mod=contract_schemas, use_default=False
+        )
+        if adapted is not None:
+            return adapted
+    elif contract_schemas is not None:
         return contract_schemas.validate_sarif_report(payload)
     if not isinstance(payload, dict):
         return ["SARIF payload must be a JSON object"]
@@ -1056,6 +1064,10 @@ def _load_denylist(denylist_path: Path | None) -> object | None:
     """Load the denylist when a path is given; the secrets/IP guard module must be importable."""
     if denylist_path is None:
         return None
+    if prescan_guard_adapter is not None:
+        return prescan_guard_adapter.load_denylist_config(
+            denylist_path, secrets_mod=secrets_ip_guard, use_default=False
+        )
     if secrets_ip_guard is None:
         raise ValueError("secrets_ip_guard module is required to load a denylist file")
     return secrets_ip_guard.load_denylist(denylist_path)
@@ -1070,9 +1082,15 @@ def _load_quota_tracker(
     """
     if quota_config_path is None:
         return None, DEFAULT_QUOTA_FILE
-    if rate_limit_guard is None:
-        raise ValueError("rate_limit_guard module is required to load a quota config file")
-    quota_config = rate_limit_guard.load_quota_config(quota_config_path)
+    if prescan_guard_adapter is not None:
+        tracker, quota_config = prescan_guard_adapter.load_quota_tracker(
+            quota_config_path, rate_mod=rate_limit_guard, use_default=False
+        )
+    else:
+        if rate_limit_guard is None:
+            raise ValueError("rate_limit_guard module is required to load a quota config file")
+        quota_config = rate_limit_guard.load_quota_config(quota_config_path)
+        tracker = rate_limit_guard.ScanQuotaTracker(quota_config)
     if quota_config.is_empty:
         return None, DEFAULT_QUOTA_FILE
     resolved_cfg = quota_config_path.resolve()
@@ -1081,7 +1099,7 @@ def _load_quota_tracker(
         report_file = _norm_rel(resolved_cfg, resolved_repo)
     else:
         report_file = resolved_cfg.name
-    return rate_limit_guard.ScanQuotaTracker(quota_config), report_file
+    return tracker, report_file
 
 
 def _rate_limit_finding(
@@ -1090,9 +1108,14 @@ def _rate_limit_finding(
     """The NSA-RATE-01 finding when this invocation is over the rate limit, else None."""
     if rate_limiter is None:
         return None
-    if rate_limit_guard is None:
-        raise ValueError("rate_limit_guard module is required to enforce a rate limiter")
-    _, rate_match = rate_limit_guard.check_invocation_rate(str(repo.resolve()), rate_limiter)
+    if prescan_guard_adapter is not None:
+        _, rate_match = prescan_guard_adapter.check_invocation_rate_limit(
+            str(repo.resolve()), rate_limiter, rate_mod=rate_limit_guard, use_default=False
+        )
+    else:
+        if rate_limit_guard is None:
+            raise ValueError("rate_limit_guard module is required to enforce a rate limiter")
+        _, rate_match = rate_limit_guard.check_invocation_rate(str(repo.resolve()), rate_limiter)
     if rate_match is None:
         return None
     return _finding(rate_match.rule_id, rate_match.severity, report_file, rate_match.line, rate_match.message)
@@ -1383,7 +1406,12 @@ def _quota_config_path_to_use(ap: argparse.ArgumentParser, args: argparse.Namesp
 
 def _rbac_policy_path_to_use(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: Path) -> Path | None:
     """Return `--rbac-policy` (resolved), else `.prescan-rbac.json` when present, or None when disabled."""
-    default_file = auth_rbac_guard.DEFAULT_RBAC_POLICY_FILE if auth_rbac_guard is not None else ".prescan-rbac.json"
+    if prescan_guard_adapter is not None:
+        default_file = prescan_guard_adapter.default_rbac_policy_filename(
+            rbac_mod=auth_rbac_guard, use_default=False
+        )
+    else:
+        default_file = auth_rbac_guard.DEFAULT_RBAC_POLICY_FILE if auth_rbac_guard is not None else ".prescan-rbac.json"
     return _resolve_policy_path(
         ap, repo, flag="--rbac-policy", explicit=args.rbac_policy, skip=args.no_rbac_policy, default_name=default_file
     )
@@ -1394,6 +1422,15 @@ def _enforce_rbac(ap: argparse.ArgumentParser, args: argparse.Namespace, repo: P
     policy_path = _rbac_policy_path_to_use(ap, args, repo)
     if policy_path is None:
         return None
+    if prescan_guard_adapter is not None:
+        return prescan_guard_adapter.enforce_rbac_action(
+            policy_path,
+            actor=args.actor or "",
+            action=action,
+            resource=f"repo:{repo.name}",
+            rbac_mod=auth_rbac_guard,
+            use_default=False,
+        )
     if auth_rbac_guard is None:
         return "auth_rbac_guard module is required to enforce an RBAC policy"
     try:
@@ -1421,10 +1458,21 @@ def _record_audit_event(
     if args.audit_log is None:
         return None
     _require_path_arg(ap, "--audit-log", args.audit_log)
-    if audit_trail is None:
-        return "audit_trail module is required for --audit-log"
     raw_log = Path(args.audit_log)
     log_path = raw_log if raw_log.is_absolute() else (repo / raw_log)
+    if prescan_guard_adapter is not None:
+        return prescan_guard_adapter.append_audit_event(
+            log_path,
+            actor=args.actor or "",
+            action=action,
+            resource=f"repo:{repo.name}",
+            outcome=outcome,
+            details=details,
+            audit_mod=audit_trail,
+            use_default=False,
+        )
+    if audit_trail is None:
+        return "audit_trail module is required for --audit-log"
     actor = (args.actor or "").strip() or "local-cli"
     try:
         audit_trail.append_event(

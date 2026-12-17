@@ -20,6 +20,8 @@ if str(TESTS_DIR) not in sys.path:
 from prescan_guard_test_helpers import (  # noqa: E402
     ROOT,
     _extract_action_run_script,
+    _git,
+    _init_git_repo,
     _malformed_strict_values,
     _poison_module_source,
     _run_composite_action,
@@ -344,6 +346,177 @@ class TestPrescanActionIsolation(unittest.TestCase):
             )
             self._assert_strict_input_rejected(proc_no_out)
             self.assertEqual(outputs_no_out, {})
+
+    def test_action_sarif_and_verify_rim_inputs_emit_expected_outputs_and_reports(self) -> None:
+        if shutil.which("bash") is None or shutil.which("python3") is None:
+            self.skipTest("bash and python3 are required to execute action.yml")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "rim-repo"
+            _write(
+                repo,
+                ".github/workflows/ci.yml",
+                (
+                    "name: CI\n"
+                    "on: [push]\n"
+                    "permissions:\n"
+                    "  contents: read\n"
+                    "jobs:\n"
+                    "  build:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                    "      - run: echo ok\n"
+                ),
+            )
+            rim_path = repo / "baseline.rim.json"
+            prescan_guard.generate_rim(repo, rim_path)
+            sarif_pass = root / "pass.sarif"
+
+            proc_pass, out_pass = _run_composite_action(
+                repo,
+                mode="full",
+                strict="true",
+                extra_env={
+                    "INPUT_SARIF_FILE": str(sarif_pass),
+                    "INPUT_VERIFY_RIM": str(rim_path),
+                },
+            )
+            self.assertEqual(proc_pass.returncode, 0, proc_pass.stdout + proc_pass.stderr)
+            self.assertEqual(out_pass, {"status": "PASS", "finding_count": "0"})
+            sarif_pass_doc = json.loads(sarif_pass.read_text(encoding="utf-8"))
+            self.assertEqual(sarif_pass_doc["version"], "2.1.0")
+            self.assertEqual(sarif_pass_doc["runs"][0]["results"], [])
+
+            _write(
+                repo,
+                ".github/workflows/ci.yml",
+                (
+                    "name: CI\n"
+                    "on: [push]\n"
+                    "permissions:\n"
+                    "  contents: read\n"
+                    "jobs:\n"
+                    "  build:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n"
+                    "      - run: echo tampered\n"
+                ),
+            )
+            sarif_fail = root / "fail.sarif"
+            proc_fail, out_fail = _run_composite_action(
+                repo,
+                mode="full",
+                strict="true",
+                extra_env={
+                    "INPUT_SARIF_FILE": str(sarif_fail),
+                    "INPUT_VERIFY_RIM": str(rim_path),
+                },
+            )
+            self.assertEqual(proc_fail.returncode, 1, proc_fail.stdout + proc_fail.stderr)
+            self.assertEqual(out_fail, {"status": "FAIL", "finding_count": "1"})
+            sarif_fail_doc = json.loads(sarif_fail.read_text(encoding="utf-8"))
+            self.assertEqual(sarif_fail_doc["version"], "2.1.0")
+            self.assertEqual(
+                [r["ruleId"] for r in sarif_fail_doc["runs"][0]["results"]],
+                ["NSA-RIM-01"],
+            )
+
+    def test_action_git_diff_input_scopes_scan_to_changed_files(self) -> None:
+        if shutil.which("bash") is None or shutil.which("python3") is None or shutil.which("git") is None:
+            self.skipTest("bash, python3, and git are required to execute action.yml")
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "diff-repo"
+            repo.mkdir()
+            _init_git_repo(repo)
+            _write(repo, "src/legacy.py", "import requests\nrequests.get('https://example.invalid', verify=False)\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "baseline")
+
+            proc_clean, out_clean = _run_composite_action(
+                repo,
+                mode="pr",
+                strict="true",
+                extra_env={"INPUT_GIT_DIFF": "HEAD"},
+            )
+            self.assertEqual(proc_clean.returncode, 0, proc_clean.stdout + proc_clean.stderr)
+            self.assertEqual(out_clean, {"status": "PASS", "finding_count": "0"})
+
+            _write(repo, "src/added.py", "import requests\nrequests.get('https://example.invalid', verify=False)\n")
+            proc_fail, out_fail = _run_composite_action(
+                repo,
+                mode="pr",
+                strict="true",
+                extra_env={"INPUT_GIT_DIFF": "HEAD"},
+            )
+            self.assertEqual(proc_fail.returncode, 1, proc_fail.stdout + proc_fail.stderr)
+            self.assertEqual(out_fail, {"status": "FAIL", "finding_count": "1"})
+            payload = json.loads(proc_fail.stdout)
+            self.assertEqual([f["file"] for f in payload["findings"]], ["src/added.py"])
+
+    def test_action_operational_errors_preserve_exit_2_emit_fail_and_clean_tmpfile(self) -> None:
+        if shutil.which("bash") is None or shutil.which("python3") is None:
+            self.skipTest("bash and python3 are required to execute action.yml")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "clean-repo"
+            tmp_dir = root / "tmp"
+            tmp_dir.mkdir()
+            _write(repo, "src/app.py", "print('clean')\n")
+
+            proc_missing, out_missing = _run_composite_action(
+                repo,
+                mode="full",
+                strict="true",
+                extra_env={
+                    "INPUT_REPO_PATH": str(root / "does-not-exist"),
+                    "TMPDIR": str(tmp_dir),
+                },
+            )
+            self.assertEqual(proc_missing.returncode, 2, proc_missing.stdout + proc_missing.stderr)
+            self.assertEqual(proc_missing.stdout, "")
+            self.assertNotIn("JSONDecodeError", proc_missing.stderr)
+            self.assertIn("error:", proc_missing.stderr)
+            self.assertEqual(out_missing, {"status": "FAIL"})
+            self.assertEqual(list(tmp_dir.iterdir()), [], "Temporary JSON output file must be cleaned up on exit 2")
+
+            injected_target = root / "must-not-exist.txt"
+            proc_diff, out_diff = _run_composite_action(
+                repo,
+                mode="pr",
+                strict="true",
+                extra_env={
+                    "INPUT_GIT_DIFF": f"--output={injected_target}",
+                    "TMPDIR": str(tmp_dir),
+                },
+            )
+            self.assertEqual(proc_diff.returncode, 2, proc_diff.stdout + proc_diff.stderr)
+            self.assertEqual(proc_diff.stdout, "")
+            self.assertNotIn("JSONDecodeError", proc_diff.stderr)
+            self.assertEqual(out_diff, {"status": "FAIL"})
+            self.assertFalse(injected_target.exists())
+            self.assertEqual(list(tmp_dir.iterdir()), [])
+
+            proc_no_gh_clean, out_no_gh_clean = _run_composite_action(
+                repo,
+                mode="full",
+                strict="true",
+                unset_env=("GITHUB_OUTPUT",),
+            )
+            self.assertEqual(proc_no_gh_clean.returncode, 0, proc_no_gh_clean.stdout + proc_no_gh_clean.stderr)
+            self.assertEqual(out_no_gh_clean, {})
+
+            proc_no_gh_err, out_no_gh_err = _run_composite_action(
+                repo,
+                mode="full",
+                strict="true",
+                extra_env={"INPUT_REPO_PATH": str(root / "does-not-exist")},
+                unset_env=("GITHUB_OUTPUT",),
+            )
+            self.assertEqual(proc_no_gh_err.returncode, 2, proc_no_gh_err.stdout + proc_no_gh_err.stderr)
+            self.assertEqual(out_no_gh_err, {})
+            self.assertNotIn("JSONDecodeError", proc_no_gh_err.stderr)
 
 
 if __name__ == "__main__":

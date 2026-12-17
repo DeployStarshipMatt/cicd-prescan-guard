@@ -94,17 +94,28 @@ runs:
         fi
 
         tmp_json="$(mktemp)"
+        trap 'rm -f "$tmp_json"' EXIT
         set +e
         python3 -I -S -B "${GITHUB_ACTION_PATH}/prescan_guard.py" "${args[@]}" > "$tmp_json"
         rc=$?
         set -e
 
-        cat "$tmp_json"
-        python3 -I -S -B - "$tmp_json" >> "$GITHUB_OUTPUT" <<'PY'
+        if [ -s "$tmp_json" ]; then
+          cat "$tmp_json"
+        fi
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          python3 -I -S -B - "$tmp_json" >> "$GITHUB_OUTPUT" <<'PY'
         import json, pathlib, sys
-        data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-        print(f"status={data.get('status', 'FAIL')}")
-        print(f"finding_count={data.get('findingCount', 0)}")
+        raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw) if raw.strip() else None
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            print(f"status={data.get('status', 'FAIL')}")
+            print(f"finding_count={data.get('findingCount', 0)}")
+        else:
+            print("status=FAIL")
         PY
-        rm -f "$tmp_json"
+        fi
         exit "$rc"
